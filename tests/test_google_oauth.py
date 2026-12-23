@@ -350,7 +350,13 @@ def test_google_ui_admin_csrf_callback_and_clear_configuration_error(tmp_path):
         admin_auth=auth,
     )
     web = TestClient(app)
-    assert web.get("/oauth/callback/google?state=x&code=y").status_code == 401
+    # Cross-site provider returns omit Strict cookies. Landing must be inert
+    # and public; only a same-origin, authenticated POST can redeem the code.
+    landing = web.get("/oauth/callback/google?state=x&code=y")
+    assert landing.status_code == 200
+    assert "text/html" in landing.headers["content-type"]
+    assert "state=x" not in landing.text
+    assert web.post("/oauth/callback/google", json={"state": "x", "code": "y"}).status_code == 401
     web.cookies.set(SESSION_COOKIE, auth.issue("admin")[0])
     accounts = web.get("/oauth/accounts").json()
     assert accounts["providers"]["company"] == "google"
@@ -365,11 +371,19 @@ def test_google_ui_admin_csrf_callback_and_clear_configuration_error(tmp_path):
     google.http = GoogleHttp([tokens(), identity()])
     response = web.post("/oauth/start/company", headers={"X-CSRF-Token": csrf})
     state = response.json()["state"]
-    assert web.get(f"/oauth/callback/microsoft?state={state}&code=test").status_code == 400
-    response = web.get(f"/oauth/callback/google?state={state}&code=test", follow_redirects=False)
-    assert response.status_code == 303
-    assert response.headers["location"] == "/oauth?status=authorized&account=company"
-    assert web.get(f"/oauth/callback/google?state={state}&code=test").status_code == 400
+    session_cookie = web.cookies[SESSION_COOKIE]
+    web.cookies.clear()
+    assert web.get(f"/oauth/callback/google?state={state}&code=test").status_code == 200
+    assert google.http.calls == []
+    web.cookies.set(SESSION_COOKIE, session_cookie)
+    body = {"state": state, "code": "test"}
+    assert web.post("/oauth/callback/google", json=body).status_code == 403
+    headers = {"X-CSRF-Token": csrf}
+    assert web.post("/oauth/callback/microsoft", json=body, headers=headers).status_code == 400
+    response = web.post("/oauth/callback/google", json=body, headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"account": "company", "status": "authorized"}
+    assert web.post("/oauth/callback/google", json=body, headers=headers).status_code == 400
 
 
 def test_google_credentials_participate_in_background_refresh(tmp_path):

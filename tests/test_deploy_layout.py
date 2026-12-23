@@ -366,6 +366,8 @@ def test_systemd_units_are_root_neutral_templates() -> None:
         "evergarden-production-dispatch.service",
         "evergarden-production-dispatch.timer",
         "evergarden-dispatch-alarm.service",
+        "evergarden-mail-ui-grant.service",
+        "evergarden-mail-ui-grant.timer",
     }
     for unit in units:
         text = unit.read_text(encoding="utf-8")
@@ -404,6 +406,12 @@ def test_timer_installer_renders_units_for_an_explicit_root(tmp_path: Path) -> N
     service = (units / "evergarden-production-dispatch.service").read_text()
     assert f"WorkingDirectory={root}\n" in service
     alarm = (units / "evergarden-dispatch-alarm.service").read_text()
+    grant = (units / "evergarden-mail-ui-grant.service").read_text()
+    assert f"WorkingDirectory={root}\n" in grant
+    assert (
+        "ExecStart=/usr/bin/env python3 -m deploy.scripts.renew_mail_ui_token --restart-mcp"
+        in grant
+    )
     assert f"ExecStart={root}/deploy/scripts/record_dispatch_failure.sh" in alarm
     assert "@EVERGARDEN_ROOT@" not in service + alarm
 

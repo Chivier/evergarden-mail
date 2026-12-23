@@ -108,8 +108,10 @@ class PrivateJsonStore:
         finally:
             os.close(descriptor)
 
-    def write_json(self, value: dict[str, Any]) -> dict[str, Any]:
+    def write_json(self, value: dict[str, Any], *, max_bytes: int | None = None) -> dict[str, Any]:
         payload = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        if max_bytes is not None and len(payload.encode("utf-8")) > max_bytes:
+            raise self._fail(f"exceeds {max_bytes // 1024} KiB")
         descriptor, temporary = tempfile.mkstemp(
             prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
         )

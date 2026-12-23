@@ -284,6 +284,133 @@ def test_counts_filters_and_keyset_pages_deduplicate_before_filtering(tmp_path):
         snapshot.page(cursor="invalid")
 
 
+def test_folder_stats_use_the_same_locations_and_flags_as_cleanup(tmp_path):
+    writer, reader = located(tmp_path)
+    for uid, letter in enumerate("bcd", start=2):
+        writer.upsert(message_record(letter * 24, uid=uid), uid_validity="1")
+    writer.rollover_copy_only(scheduled_slot="old", cutoff=dt.date(2027, 1, 1))
+    writer.upsert(message_record("b" * 24, uid=2, flags=("\\seen",)), uid_validity="1")
+    writer.reconcile_folder_snapshot("gmail", "INBOX", "1", {1, 2, 3})
+    with open_writer(writer.hot_path) as conn:
+        conn.execute("UPDATE message_locations SET raw_body_sha256='different' WHERE uid=3")
+    client, _, _ = _client(reader.data_dir)
+    (folder,) = _tool_value(_tool_call(client, "metadata", "list_folders", {"account": "gmail"}))
+    assert folder["messages"] == folder["actionable_count"] == 2
+    assert folder["indexed_count"] == 4
+    assert folder["historical_copy_only_count"] == 1
+    assert folder["unverified_count"] == 1
+    assert folder["actionable_unread_count"] == 1
+    filters = {"inbox_only": True, "actionable_only": True, "unread_only": True}
+    rows = _tool_value(_tool_call(client, "metadata", "list_recent", filters))
+    assert [row["id"] for row in rows] == [MID]
+    assert _tool_value(_tool_call(client, "metadata", "count_mail", filters))["count"] == 1
+
+
+def test_inbox_case_matches_across_archive_lists_and_cleanup(tmp_path):
+    writer, reader = located(tmp_path)
+    writer.upsert(message_record("b" * 24, folder="Inbox", uid=2), uid_validity="1")
+    writer.upsert(message_record("c" * 24, folder="Projects", uid=3), uid_validity="2")
+    snapshot = LocationSnapshot(reader)
+    inbox, projects = snapshot.folders()
+    assert inbox["folder"] == "INBOX" and inbox["messages"] == 2
+    assert projects["indexed_count"] == 1
+    assert snapshot.counts(folder="projects")["count"] == 0
+    for name in ("INBOX", "Inbox", "inbox"):
+        assert snapshot.counts(folder=name, actionable_only=True)["count"] == 2
+        assert len(snapshot.page(folder=name)["items"]) == 2
+        assert len(reader.list_recent(folder=name)) == reader.count_messages(folder=name) == 2
+        assert len(reader.search("Status", folder=name)) == 2
+
+
+def test_folder_stats_do_not_count_uncertain_outcomes_or_failed_sync_as_cleanup(tmp_path):
+    writer, reader = located(tmp_path)
+    snapshot = LocationSnapshot(reader, executions={MID: [{"state": "ATTEMPTING"}]})
+    (folder,) = snapshot.folders()
+    assert folder["messages"] == folder["actionable_unread_count"] == 0
+    assert folder["latest"] is None
+    assert folder["unknown_outcome_count"] == folder["provider_present_count"] == 1
+    writer.record_sync_attempt("gmail", "INBOX", "retry", "failed", "AUTHENTICATION_FAILED")
+    (folder,) = LocationSnapshot(reader).folders()
+    assert folder["counts_by_location_status"]["auth_failed"] == 1
+    assert folder["messages"] == folder["historical_copy_only_count"] == 0
+    assert LocationSnapshot(reader).folders("other") == []
+
+
+def test_briefing_separates_older_actionable_inbox_with_the_same_cutoff(tmp_path):
+    writer, reader = located(tmp_path)
+    for uid, date, flags in [
+        (2, "2026-08-16T09:59:59+00:00", ("\\Seen",)),
+        (3, "2026-08-15T10:00:00+00:00", ()),
+        (4, "", ()),
+        (5, "2026-08-14T10:00:00+00:00", ()),
+    ]:
+        writer.upsert(
+            message_record(str(uid) * 24, uid=uid, received=date, flags=flags), uid_validity="1"
+        )
+    writer.reconcile_folder_snapshot("gmail", "INBOX", "1", {1, 2, 3, 4})
+    writer.upsert(
+        message_record("b" * 24, folder="Archive", received="2026-08-15T10:00:00+00:00"),
+        uid_validity="2",
+    )
+    writer.set_sync_state("gmail", "Archive", "2", 1)
+    client, approvals, _ = _client(reader.data_dir)
+    cutoff = "2026-08-16T11:00:00+01:00"
+    filters = {"account": "gmail", "since": cutoff}
+    counts = _tool_value(_tool_call(client, "metadata", "count_mail", filters))
+    assert counts["count"] == 1
+    assert counts["inbox_backlog"] == {
+        "before": "2026-08-16T10:00:00+00:00",
+        "actionable_count": 3,
+        "actionable_unread_count": 2,
+        "undated_count": 1,
+    }
+    backlog = _tool_value(
+        _tool_call(
+            client,
+            "metadata",
+            "list_recent",
+            {
+                "account": "gmail",
+                "before": cutoff,
+                "inbox_only": True,
+                "actionable_only": True,
+            },
+        )
+    )
+    assert [row["id"] for row in backlog] == [str(uid) * 24 for uid in (2, 3, 4)]
+    unread = _tool_value(
+        _tool_call(client, "metadata", "count_mail", {**filters, "unread_only": True})
+    )
+    assert unread["inbox_backlog"]["actionable_count"] == 2
+    assert not approvals.repository.drafts
+
+
+@pytest.mark.parametrize("fault", ["stale", "sync_failed", "identity"])
+def test_unverified_cleanup_does_not_create_a_draft(tmp_path, fault):
+    writer, reader = located(tmp_path)
+    now = dt.datetime.now(dt.UTC)
+    if fault == "stale":
+        now += dt.timedelta(hours=25)
+    elif fault == "sync_failed":
+        writer.record_sync_attempt("gmail", "INBOX", "failed", "failed", "SYNC_FAILED")
+    else:
+        with open_writer(writer.hot_path) as conn:
+            conn.execute("UPDATE message_locations SET raw_body_sha256='different'")
+    client, approvals, _ = _client(reader.data_dir, now=lambda: now)
+    result = _tool_call(
+        client,
+        "delete-draft",
+        "preview_trash",
+        {
+            "account": "gmail",
+            "stable_message_id": MID,
+        },
+    ).json()["result"]
+    assert result["isError"] is True
+    assert json.loads(result["content"][0]["text"])["location_status"] == "unverified"
+    assert not approvals.repository.drafts
+
+
 def test_feedback_concurrent_dedup_decisions_recovery_and_unknown_are_separate(tmp_path):
     writer, reader = located(tmp_path)
     writer.reconcile_folder_snapshot("gmail", "INBOX", "1", set())
@@ -388,6 +515,7 @@ def test_mcp_diagnostic_feedback_scope_correlation_and_blocked_actions(tmp_path)
     detail = json.loads(result["content"][0]["text"])
     assert detail["reason_code"] == "NO_ACTIVE_PROVIDER_LOCATION"
     assert detail["feedback_url"]
+    assert "view=diagnostics" in detail["feedback_url"]
     args = dict(
         stable_message_id=MID,
         intended_action="trash",
@@ -426,13 +554,20 @@ def test_feedback_page_is_authenticated_and_submission_requires_csrf(tmp_path):
             gateway=gateway,
         )
     )
-    response = client.get("/feedback?message_id=" + MID, follow_redirects=False)
+    reader_url = "/?message_id=" + MID
+    legacy = "/feedback?message_id=" + MID
+    response = client.get(legacy, follow_redirects=False)
     assert response.status_code == 303
+    assert response.headers["location"] == reader_url
+    response = client.get(reader_url, follow_redirects=False)
     assert "next=" in response.headers["location"]
     assert client.get("/assets/feedback.js").status_code == 401
     _login(client, password)
     session = client.get("/api/session").json()
     assert client.get("/feedback").status_code == 200
+    assert client.get(legacy).url.path == "/"
+    for query in ("&view=diagnostics", "&issue_id=example"):
+        assert client.get(legacy + query, follow_redirects=False).status_code == 200
     assert client.get("/assets/feedback.js").status_code == 200
     assert client.get("/assets/feedback.css").status_code == 200
     assert client.post("/api/mcp/submit_mail_feedback", json={"arguments": {}}).status_code == 403

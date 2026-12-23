@@ -35,9 +35,11 @@ is stored in the browser; without one, the browser's language decides.
 - The search box searches subject, sender and body of the archive.
 - **Sync mail** runs a read-only sync now. It does not change the Seen state
   at the provider. The hourly scheduled sync does the same in the background.
-- Selecting a message opens it on the right. Bodies are always shown as plain
-  text; HTML and remote images are never loaded. **Monospace** switches the
-  font. Attachments have a **Download** button and are never opened for you.
+- Selecting a message opens it on the right. When archived HTML is available,
+  you can switch between **HTML** and **Plain text**. The reader blocks remote
+  images and active content. **Monospace** changes the plain-text font.
+  Use **Copy message link** to open the message directly after signing in.
+  Attachments have a **Download** button.
 - A message marked "Needs verification" has no confirmed location in the
   latest provider snapshot; see [Mail issues](#mail-issues-and-feedback).
 

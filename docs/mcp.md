@@ -170,6 +170,49 @@ Schemas reject unknown fields, wrong types and out-of-range values.
 There is no tool to approve, to delete permanently, to expunge or to send raw
 provider commands.
 
+## Inbox briefings and cleanup
+
+Check `sync_status` first. A failed or stale sync can leave zero actionable
+messages even when the mailbox contains mail. Each message counts once in
+its indexed logical folder, including when the provider exposes several labels.
+`list_folders.messages` and `latest` now describe actionable messages.
+Use `indexed_count` and `latest_indexed` for the full archive. An inactive
+location leaves history in the archive. An active UID with an identity
+conflict needs investigation and is excluded from cleanup.
+
+For a briefing, call `count_mail` with the start of the reporting window.
+For example, the following arguments use local midnight in a UTC+01 zone.
+
+```json
+{"account":"work","since":"2026-08-16T00:00:00+01:00","inbox_only":true,"actionable_only":true}
+```
+
+Report `actionable_count` and `actionable_unread_count` for the window and
+the same fields under `inbox_backlog` for earlier mail. Both include read
+messages in their totals. The boundary belongs to the new window. Undated
+items stay in the backlog and contribute to `undated_count`. Without
+`actionable_only`, `count` includes all matching indexed records. To see the
+backlog, replace `since` with `before` at the same instant in `list_recent`,
+set `paginated` to true and pass each `next_cursor` as `cursor` until null.
+The workbench uses the browser's local midnight for **Earlier Inbox**.
+Keep decisions separate from these counts. Never resubmit an expired review
+automatically.
+
+## Reading Sent
+
+`list_sent_metadata` keeps every returned copy. `candidate_group` is local to
+the response and groups identical header dates, sender addresses, To, Cc and
+subjects within one account. `candidate_group_size` indicates possible copies.
+Neither the row count nor the group count establishes how many sends occurred.
+Use the execution ledger for Evergarden submissions.
+
+Set `include_summary` to true for `items` and per-account `accounts` coverage,
+including an empty result. `per_account_limit` bounds the newest search UIDs
+examined before header date filtering. Check `truncated`, `missing_header_count`,
+`invalid_date_count` and `outside_window_count`. IMAP search uses the server's
+internal date and the returned rows use the Date header. Even an untruncated
+scan cannot establish gap-free history, so `completeness_verified` stays false.
+
 ## How writes work for an agent
 
 Every write is two steps: a `prepare_*`/`preview_*` tool creates an immutable

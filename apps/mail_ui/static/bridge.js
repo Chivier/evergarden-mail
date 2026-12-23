@@ -48,7 +48,7 @@
       render();
       if (count) {
         showNotice(t("bridge.arrived", { n: count }));
-        messagePreloads.clear();
+        clearMessagePreloads();
         void loadMessages({ refresh: true });
         if (typeof Notification !== "undefined" && Notification.permission === "granted") {
           const notification = new Notification(t("bridge.notificationTitle"), { body: t("bridge.notificationBody", { n: count }), tag: "evergarden-company-mail" });
@@ -63,7 +63,7 @@
     if (!button) return;
     try {
       // The workbench owns the login redirect for an expired session.
-      const session = await jsonRequest("/api/session", { loginRedirect: false });
+      const session = await workbenchSession();
       accounts = session.bridge_accounts || [];
       if (!accounts.length) return;
       csrf = session.csrf;

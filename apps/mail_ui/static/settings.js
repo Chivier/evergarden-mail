@@ -243,7 +243,17 @@ function renderRuntimeSettings() {
 function runtimeChanges() {
   return Object.fromEntries((settingsState.runtime?.fields || []).map((field) => {
     const input = settingsEl(`runtime-${field.name}`);
-    return [field.name, field.type === "checkbox" ? input.checked : field.type === "number" ? Number(input.value) : input.value];
+    if (field.type === "checkbox") return [field.name, input.checked];
+    if (field.type === "number") {
+      const trimmed = input.value.trim();
+      const parsed = Number(trimmed);
+      if (!trimmed || !Number.isSafeInteger(parsed)) {
+        input.focus();
+        throw new Error(`${t(`settings.field.${field.name}`)} (${field.env})`);
+      }
+      return [field.name, parsed];
+    }
+    return [field.name, input.value];
   }).filter(([name, value]) => settingsState.runtime.fields.find((f) => f.name === name).value !== value));
 }
 async function saveRuntimeSettings() {
@@ -291,6 +301,7 @@ async function startSettings() {
     settingsEl("settingsResource").value = settingsState.session.mcp_resource;
     settingsEl("settingsKeyForm").hidden = !settingsState.session.api_keys_enabled;
     settingsEl("keysUnavailable").hidden = settingsState.session.api_keys_enabled;
+    settingsEl("settingsScopes").replaceChildren();
     for (const scope of settingsState.session.mcp_scopes) {
       const label = settingsNode("label", undefined, "check-label");
       const check = document.createElement("input"); check.type = "checkbox"; check.value = scope;

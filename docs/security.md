@@ -26,7 +26,7 @@ protects, how, and where the protection ends. To report a vulnerability, see
 | A stolen MCP token | Scope-limited, expiring, revocable at once. It can read what its scopes allow and prepare drafts, but cannot approve. |
 | Forged browser identity | Own administrator login (scrypt), signed HttpOnly SameSite=Strict cookie (`__Host-` prefixed when Secure), CSRF token on every change, server-side sign-out, login throttling per client address. The gateway clears caller-supplied `Remote-*` identity headers and decides the client address itself (see [Browser sessions and sign-in](#browser-sessions-and-sign-in)). `/mcp` ignores the cookie. |
 | OAuth code or token theft | PKCE S256, encrypted one-time state that expires after ten minutes, exact redirect URI, fixed provider endpoints, tokens only in the encrypted store. |
-| Active content in mail | Mail is shown as sanitized plain text; HTML is never rendered and no remote content is fetched. The web pages load no external scripts, fonts or trackers, under a strict Content-Security-Policy. |
+| Active content in mail | The workbench renders sanitized HTML in a sandboxed frame. The frame blocks scripts, forms, and remote resources. MCP returns redacted plain text. |
 | Dangerous attachments | Separate scope, size, type, content and macro checks; never opened by Evergarden. |
 | Verification-code abuse | Codes are redacted everywhere except the dedicated, recent, context-bound lookup, and are never submitted automatically. |
 | Secrets in the repository | Runtime state lives under the ignored `.local/`; a privacy scanner and gitleaks run in pre-commit and CI. |
@@ -71,7 +71,7 @@ needs to start (`CHOWN`, `DAC_OVERRIDE`, `SETGID`, `SETUID`).
 | Administrator password | `.local/run/admin_credentials.json` | setup | scrypt hash only. The password is printed once. |
 | Session key | `.local/run/admin_session_key` | setup | Signs browser sessions. Replacing it signs every browser out. |
 | Sign-out record | `.local/run/mail-config/admin_session_revocations.json` | web UI (on sign-out) | Not a secret, but integrity matters: per-administrator "signed out before" times, mode 0600. See below. |
-| Web UI's MCP token | `.local/run/mail_ui_mcp_token`, `compatibility_tokens.json` | setup | Valid 365 days; renew with `./deploy/setup --renew-mail-ui-grant`. The registry holds only its hash. |
+| Web UI's MCP token | `.local/run/mail_ui_mcp_token`, `compatibility_tokens.json` | setup | Valid 365 days; renew with `./deploy/setup --renew-mail-ui-grant` or `evergarden-mail-ui-grant.timer`. The registry holds only its hash. |
 | API keys | `.local/run/mcp-api-keys/api_keys.json` | web UI | Hashes only; at most 32 keys of at most 365 days. |
 | Mailbox passwords, OAuth tokens, Google client | `.local/data/secrets/credentials.db` | `set-password`, OAuth pages, `set-google-client` | AES-256-GCM; each record bound to host id, record id and version. |
 
@@ -94,6 +94,11 @@ For keeping deployment secrets in Git encrypted with SOPS and age, see
   accept from a secure origin with `Path=/` and no `Domain`; on a loopback
   `http://` install it is `evergarden_admin_session`. Your reverse proxy or CDN
   must not rewrite cookie names, domains or paths.
+- **Provider callbacks.** The provider returns to an inert public page because
+  Strict cookies are omitted on cross-site navigations. That page checks the
+  administrator session from the same origin, then submits the authorization
+  code by POST with the session's CSRF token and same-origin check. GET never redeems a code; PKCE,
+  provider binding and one-time state checks still apply to the exchange.
 - **Sign-out is server-side and global.** Signing out records the current time
   for that administrator in `EVERGARDEN_ADMIN_SESSION_REVOCATION_FILE`
   (default `/run/mail-config/admin_session_revocations.json`, which is

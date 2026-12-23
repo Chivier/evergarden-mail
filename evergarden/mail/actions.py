@@ -10,6 +10,7 @@ import imaplib
 import logging
 import re
 import smtplib
+import sqlite3
 import ssl
 import threading
 from collections.abc import Callable
@@ -25,9 +26,9 @@ from evergarden.approvals.service import (
     ProviderProvedNotApplied,
     ProviderSourceGone,
 )
-from evergarden.archive.sqlite_archive import ArchiveReader, ArchiveWriter
+from evergarden.archive.sqlite_archive import ArchiveReader, ArchiveWriter, ProviderIdentityConflict
 from evergarden.audit.redaction import redact_text
-from evergarden.auth.credential_store import CredentialStore
+from evergarden.auth.credential_store import CredentialStore, CredentialStoreError
 from evergarden.mail.imap_connector import ImapConnector, UnsupportedAuthKind
 from evergarden.mail.models import AccountConfig, normalize_message_id
 from evergarden.mail.smtp_connector import SmtpConnector, UnsupportedSmtpMode
@@ -69,10 +70,13 @@ def _same_message(
     """
     expected_hash = str(payload.get("raw_body_sha256") or "")
     expected_stable_id = str(payload.get("stable_message_id") or "")
+    expected_message_id = normalize_message_id(str(payload.get("provider_message_id") or ""))
+    if not expected_hash and not expected_stable_id and not expected_message_id:
+        return False
     hash_ok = not expected_hash or hashlib.sha256(raw).hexdigest() == expected_hash
     if not hash_ok and not _message_id_anchored(payload):
         return False
-    if hash_ok and not expected_stable_id and not require_stable_id:
+    if hash_ok and not expected_stable_id and not require_stable_id and not expected_message_id:
         return True
     parsed = parse_message(
         account=str(payload.get("account") or ""),
@@ -82,11 +86,12 @@ def _same_message(
         flags=flags,
         raw_size=raw_size,
     )
-    if parsed.stable_id != expected_stable_id:
+    if (expected_stable_id or require_stable_id) and parsed.stable_id != expected_stable_id:
         return False
-    if not hash_ok:
-        expected_message_id = normalize_message_id(str(payload["provider_message_id"]))
-        return normalize_message_id(parsed.message_id) == expected_message_id
+    # SEARCH HEADER is only a substring filter. Sent lookups have no body hash
+    # or stable id, so always compare the fetched Message-ID before confirming.
+    if expected_message_id and normalize_message_id(parsed.message_id) != expected_message_id:
+        return False
     return True
 
 
@@ -344,6 +349,12 @@ class MailActionExecutor:
         limit: int,
     ) -> list[dict[str, Any]]:
         """Read bounded Sent headers directly without persisting or mutating provider mail."""
+        return self.sent_metadata_report(alias, since=since, before=before, limit=limit)["items"]
+
+    def sent_metadata_report(
+        self, alias: str, *, since: dt.datetime, before: dt.datetime, limit: int
+    ) -> dict[str, Any]:
+        """Report the coverage of this header scan, never a count of SMTP submissions."""
         if since.tzinfo is None or before.tzinfo is None or since >= before:
             raise ProviderDefinitelyRejected("Sent metadata time window is malformed")
         if not 1 <= limit <= 500:
@@ -351,60 +362,116 @@ class MailActionExecutor:
         account = self._account({"account": alias})
         since_utc = since.astimezone(dt.UTC)
         before_utc = before.astimezone(dt.UTC)
-        with self._imap(account) as client:
-            self._select(client, account.sent_folder, readonly=True)
-            # SINCE compares server-local INTERNALDATE by day; start one day
-            # early so a message near the boundary is not dropped — the Date
-            # window filter below discards the extras.
-            status, values = client.uid(
-                "SEARCH",
-                None,
-                "SINCE",
-                _imap_date(since_utc - dt.timedelta(days=1)),
-            )
-            if status != "OK":
-                raise ProviderDefinitelyRejected("Sent metadata search was rejected")
-            uids = [int(value) for value in (values[0] or b"").split()] if values else []
-            rows: list[dict[str, Any]] = []
-            for uid in reversed(uids[-limit:]):
-                fetched = self._fetch_sent_header(client, uid)
-                if fetched is None:
-                    continue
-                raw, flags, raw_size = fetched
-                parsed = parse_message(
-                    account=account.alias,
-                    folder=account.sent_folder,
-                    uid=uid,
-                    raw=raw,
-                    flags=flags,
-                    raw_size=raw_size,
-                )
-                try:
-                    received = dt.datetime.fromisoformat(
-                        parsed.date_received.replace("Z", "+00:00")
+        for attempt in range(2):
+            try:
+                with self._imap(account) as client:
+                    self._select(client, account.sent_folder, readonly=True)
+                    # SINCE compares server-local INTERNALDATE by day; start one day
+                    # early so a message near the boundary is not dropped — the Date
+                    # window filter below discards the extras.
+                    status, values = client.uid(
+                        "SEARCH",
+                        None,
+                        "SINCE",
+                        _imap_date(since_utc - dt.timedelta(days=1)),
                     )
-                except ValueError:
+                    if status != "OK":
+                        raise ProviderDefinitelyRejected("Sent metadata search was rejected")
+                    if not values or any(not isinstance(line, bytes) for line in values):
+                        raise ProviderNotAttempted("Sent metadata search response was incomplete")
+                    tokens = b" ".join(values).split()
+                    if any(
+                        not token.isdigit() or not 0 < int(token) <= 0xFFFFFFFF for token in tokens
+                    ):
+                        raise ProviderNotAttempted("Sent metadata search returned a malformed UID")
+                    uids = sorted({int(token) for token in tokens})
+                    rows: list[dict[str, Any]] = []
+                    groups: dict[tuple, list[dict]] = {}
+                    missing = invalid = outside = 0
+                    for uid in reversed(uids[-limit:]):
+                        fetched = self._fetch_sent_header(client, uid)
+                        if fetched is None:
+                            missing += 1
+                            continue
+                        raw, flags, raw_size = fetched
+                        parsed = parse_message(
+                            account=account.alias,
+                            folder=account.sent_folder,
+                            uid=uid,
+                            raw=raw,
+                            flags=flags,
+                            raw_size=raw_size,
+                        )
+                        try:
+                            received = dt.datetime.fromisoformat(
+                                parsed.date_received.replace("Z", "+00:00")
+                            )
+                        except ValueError:
+                            invalid += 1
+                            continue
+                        if received.tzinfo is None:
+                            invalid += 1
+                            continue
+                        received_utc = received.astimezone(dt.UTC)
+                        if not since_utc <= received_utc < before_utc:
+                            outside += 1
+                            continue
+                        rows.append(
+                            {
+                                "id": parsed.stable_id,
+                                "account": parsed.account,
+                                "folder": parsed.folder,
+                                "sender_name": redact_text(parsed.sender_name)[:500],
+                                "sender_email": redact_text(parsed.sender_email)[:500],
+                                "recipients_to": redact_text(parsed.recipients_to)[:2000],
+                                "recipients_cc": redact_text(parsed.recipients_cc)[:2000],
+                                "subject": redact_text(parsed.subject)[:2000],
+                                "date_received": parsed.date_received,
+                                "flags": list(parsed.flags),
+                            }
+                        )
+                        # Compare full fields before redaction or truncation. A matching
+                        # header is only a hint, never evidence for send reconciliation.
+                        key = (
+                            received_utc,
+                            parsed.sender_email,
+                            parsed.recipients_to,
+                            parsed.recipients_cc,
+                            parsed.subject,
+                        )
+                        groups.setdefault(key, []).append(rows[-1])
+                for index, group in enumerate(groups.values(), start=1):
+                    for row in group:
+                        row["candidate_group"] = f"{alias}:{index}"
+                        row["candidate_group_size"] = len(group)
+                return {
+                    "items": sorted(rows, key=lambda item: item["date_received"], reverse=True),
+                    "coverage": {
+                        "account": alias,
+                        "search_uid_count": len(uids),
+                        "examined_uid_count": min(len(uids), limit),
+                        "truncated": len(uids) > limit,
+                        "missing_header_count": missing,
+                        "invalid_date_count": invalid,
+                        "outside_window_count": outside,
+                        "returned_count": len(rows),
+                        "candidate_group_count": len(groups),
+                        "possible_duplicate_groups": sum(
+                            len(group) > 1 for group in groups.values()
+                        ),
+                    },
+                }
+            except ProviderDefinitelyRejected:
+                raise
+            except (ProviderNotAttempted, TimeoutError, OSError, imaplib.IMAP4.error) as exc:
+                if attempt == 0:
                     continue
-                if received.tzinfo is None:
-                    continue
-                received_utc = received.astimezone(dt.UTC)
-                if not since_utc <= received_utc < before_utc:
-                    continue
-                rows.append(
-                    {
-                        "id": parsed.stable_id,
-                        "account": parsed.account,
-                        "folder": parsed.folder,
-                        "sender_name": redact_text(parsed.sender_name)[:500],
-                        "sender_email": redact_text(parsed.sender_email)[:500],
-                        "recipients_to": redact_text(parsed.recipients_to)[:2000],
-                        "recipients_cc": redact_text(parsed.recipients_cc)[:2000],
-                        "subject": redact_text(parsed.subject)[:2000],
-                        "date_received": parsed.date_received,
-                        "flags": list(parsed.flags),
-                    }
-                )
-        return sorted(rows, key=lambda item: item["date_received"], reverse=True)[:limit]
+                if isinstance(exc, ProviderNotAttempted):
+                    raise
+                raise ProviderNotAttempted(
+                    "IMAP Sent metadata read failed before completion"
+                ) from exc
+        raise AssertionError("unreachable Sent metadata retry state")
 
     def _account(self, payload: dict) -> AccountConfig:
         try:
@@ -645,22 +712,41 @@ class MailActionExecutor:
         }
 
     @staticmethod
-    def _copy_uid(values: Any) -> int | None:
-        text = " ".join(
-            value.decode(errors="replace") if isinstance(value, bytes) else str(value)
-            for value in (values or [])
-        )
-        match = re.search(r"COPYUID\s+\d+\s+\d+(?:[, :]\d+)*\s+(\d+)", text, flags=re.I)
-        return int(match.group(1)) if match else None
+    def _copyuid_payloads(values: Any, client: Any = None) -> list[tuple[str, bool]]:
+        entries: list[tuple[str, bool]] = []
+        for value in values or []:
+            text = value.decode(errors="replace") if isinstance(value, bytes) else str(value)
+            entries.append((text, False))
+        untagged = getattr(client, "untagged_responses", None)
+        if isinstance(untagged, dict):
+            for value in untagged.get("COPYUID") or []:
+                text = value.decode(errors="replace") if isinstance(value, bytes) else str(value)
+                entries.append((text, True))
+        return entries
 
-    @staticmethod
-    def _copy_uid_validity(values: Any) -> str | None:
-        text = " ".join(
-            value.decode(errors="replace") if isinstance(value, bytes) else str(value)
-            for value in (values or [])
-        )
-        match = re.search(r"COPYUID\s+(\d+)\s+", text, flags=re.I)
-        return match.group(1) if match else None
+    @classmethod
+    def _copy_uid(cls, values: Any, client: Any = None) -> int | None:
+        for text, from_untagged in cls._copyuid_payloads(values, client):
+            match = re.search(r"COPYUID\s+\d+\s+\d+(?:[, :]\d+)*\s+(\d+)", text, flags=re.I)
+            if match:
+                return int(match.group(1))
+            if from_untagged:
+                bare = re.match(r"^\s*\d+\s+\d+(?:[, :]\d+)*\s+(\d+)\b", text)
+                if bare:
+                    return int(bare.group(1))
+        return None
+
+    @classmethod
+    def _copy_uid_validity(cls, values: Any, client: Any = None) -> str | None:
+        for text, from_untagged in cls._copyuid_payloads(values, client):
+            match = re.search(r"COPYUID\s+(\d+)\s+", text, flags=re.I)
+            if match:
+                return match.group(1)
+            if from_untagged:
+                bare = re.match(r"^\s*(\d+)\s+\d+", text)
+                if bare:
+                    return bare.group(1)
+        return None
 
     def _execute_move(self, payload: dict) -> dict:
         account = self._account(payload)
@@ -702,6 +788,8 @@ class MailActionExecutor:
                 if strategy == "copy_preserve":
                     return self._execute_copy_preserve_source(client, payload, source)
                 raise ProviderDefinitelyRejected("provider lacks native IMAP MOVE support")
+            if isinstance(getattr(client, "untagged_responses", None), dict):
+                client.untagged_responses.pop("COPYUID", None)
             try:
                 status, values = client.uid(
                     "MOVE", str(int(payload["source_uid"])), _quote_folder(destination)
@@ -710,7 +798,7 @@ class MailActionExecutor:
                 raise ProviderOutcomeUnknown("provider MOVE outcome is unknown") from exc
             if status != "OK":
                 raise ProviderDefinitelyRejected("provider rejected IMAP MOVE")
-            destination_uid = self._copy_uid(values)
+            destination_uid = self._copy_uid(values, client)
             try:
                 verified = self._reconcile_move_with_client(client, payload)
             except Exception:
@@ -882,7 +970,12 @@ class MailActionExecutor:
         if self._select(client, folder, readonly=True) == str(payload["source_uid_validity"]):
             if self._fetch(client, int(payload["source_uid"])) is not None:
                 return False
-        return self._locate(client, folder, payload) is None
+        return (
+            self._locate(
+                client, folder, payload, fallback_recent=MAX_RECONCILIATION_FALLBACK_CANDIDATES
+            )
+            is None
+        )
 
     def _execute_uidplus_move(self, client: Any, payload: dict) -> dict:
         """COPY, verify the copy, then flag and UID EXPUNGE only the source UID."""
@@ -908,6 +1001,8 @@ class MailActionExecutor:
                 ) from exc
             if source is None:
                 raise ProviderSourceGone("approved source disappeared before provider COPY")
+            if isinstance(getattr(client, "untagged_responses", None), dict):
+                client.untagged_responses.pop("COPYUID", None)
             try:
                 status, values = client.uid("COPY", str(uid), _quote_folder(destination))
             except (TimeoutError, OSError, imaplib.IMAP4.abort) as exc:
@@ -915,8 +1010,8 @@ class MailActionExecutor:
             if status != "OK":
                 raise ProviderDefinitelyRejected("provider rejected IMAP COPY")
             copied = True
-            copied_uid = self._copy_uid(values)
-            copied_validity = self._copy_uid_validity(values)
+            copied_uid = self._copy_uid(values, client)
+            copied_validity = self._copy_uid_validity(values, client)
         unverified = "destination copy could not be verified; the source was kept"
         try:
             destination_copy = existing or self._verify_copied(
@@ -982,20 +1077,24 @@ class MailActionExecutor:
         return result
 
     def _archive_moved(self, payload: dict, destination: LocatedMessage) -> None:
-        self.archive_writer.upsert(
-            parse_message(
-                account=str(payload["account"]),
-                folder=str(payload["destination"]),
-                uid=destination.uid,
-                raw=destination.raw,
-                flags=destination.flags,
-                raw_size=destination.raw_size,
-            ),
-            uid_validity=destination.uid_validity,
+        account = str(payload["account"])
+        stable_id = str(payload["stable_message_id"])
+        record = parse_message(
+            account=account,
+            folder=str(payload["destination"]),
+            uid=destination.uid,
+            raw=destination.raw,
+            flags=destination.flags,
+            raw_size=destination.raw_size,
         )
+        if not self.archive_writer.has_message(stable_id, account):
+            self.archive_writer.upsert(record, uid_validity=destination.uid_validity)
+        else:
+            with contextlib.suppress(ProviderIdentityConflict):
+                self.archive_writer.observe_location(record, uid_validity=destination.uid_validity)
         self.archive_writer.confirm_move(
-            str(payload["stable_message_id"]),
-            account=str(payload["account"]),
+            stable_id,
+            account=account,
             source=str(payload["source_folder"]),
             destination=str(payload["destination"]),
             destination_uid=destination.uid,
@@ -1021,7 +1120,12 @@ class MailActionExecutor:
     ) -> dict:
         destination = str(payload["destination"])
         try:
-            existing = self._locate(client, destination, payload)
+            existing = self._locate(
+                client,
+                destination,
+                payload,
+                fallback_recent=MAX_RECONCILIATION_FALLBACK_CANDIDATES,
+            )
         except (imaplib.IMAP4.error, OSError) as exc:
             raise ProviderNotAttempted(
                 "provider connection failed before any mailbox change"
@@ -1046,6 +1150,8 @@ class MailActionExecutor:
             ) from exc
         if source is None:
             raise ProviderSourceGone("approved source disappeared before provider COPY")
+        if isinstance(getattr(client, "untagged_responses", None), dict):
+            client.untagged_responses.pop("COPYUID", None)
         try:
             status, values = client.uid(
                 "COPY", str(int(payload["source_uid"])), _quote_folder(destination)
@@ -1054,7 +1160,7 @@ class MailActionExecutor:
             raise ProviderOutcomeUnknown("provider COPY outcome is unknown") from exc
         if status != "OK":
             raise ProviderDefinitelyRejected("provider rejected non-destructive IMAP COPY")
-        destination_uid = self._copy_uid(values)
+        destination_uid = self._copy_uid(values, client)
         marked_source = self._mark_source_seen_after_copy(client, payload)
         try:
             verified = self._reconcile_copy_with_client(client, payload)
@@ -1179,31 +1285,38 @@ class MailActionExecutor:
             return None
 
         def record() -> None:
-            self.archive_writer.upsert(
-                parse_message(
-                    account=str(payload["account"]),
-                    folder=str(payload["destination"]),
-                    uid=destination.uid,
-                    raw=destination.raw,
-                    flags=destination.flags,
-                    raw_size=destination.raw_size,
-                ),
-                uid_validity=destination.uid_validity,
+            account = str(payload["account"])
+            stable_id = str(payload["stable_message_id"])
+            dest_record = parse_message(
+                account=account,
+                folder=str(payload["destination"]),
+                uid=destination.uid,
+                raw=destination.raw,
+                flags=destination.flags,
+                raw_size=destination.raw_size,
             )
-            self.archive_writer.observe_location(
-                parse_message(
-                    account=str(payload["account"]),
-                    folder=str(payload["source_folder"]),
-                    uid=source.uid,
-                    raw=source.raw,
-                    flags=source.flags,
-                    raw_size=source.raw_size,
-                ),
-                uid_validity=source.uid_validity,
-            )
+            if not self.archive_writer.has_message(stable_id, account):
+                self.archive_writer.upsert(dest_record, uid_validity=destination.uid_validity)
+            else:
+                with contextlib.suppress(ProviderIdentityConflict):
+                    self.archive_writer.observe_location(
+                        dest_record, uid_validity=destination.uid_validity
+                    )
+            with contextlib.suppress(ProviderIdentityConflict):
+                self.archive_writer.observe_location(
+                    parse_message(
+                        account=account,
+                        folder=str(payload["source_folder"]),
+                        uid=source.uid,
+                        raw=source.raw,
+                        flags=source.flags,
+                        raw_size=source.raw_size,
+                    ),
+                    uid_validity=source.uid_validity,
+                )
             self.archive_writer.confirm_move(
-                str(payload["stable_message_id"]),
-                account=str(payload["account"]),
+                stable_id,
+                account=account,
                 source=str(payload["source_folder"]),
                 destination=str(payload["destination"]),
                 destination_uid=destination.uid,
@@ -1379,8 +1492,15 @@ class MailActionExecutor:
         if references:
             message["References"] = " ".join(references)
         message.set_content(body)
+        seen_staged: set[str] = set()
+        seen_archive: set[tuple[str, str]] = set()
+        total_attachment_bytes = 0
         for reference in attachments:
             if reference.get("staged_attachment_id"):
+                sid = str(reference["staged_attachment_id"])
+                if sid in seen_staged:
+                    raise ProviderDefinitelyRejected("duplicate staged attachment reference")
+                seen_staged.add(sid)
                 if self.staged_attachments is None:
                     raise ProviderDefinitelyRejected("staged attachment storage is unavailable")
                 try:
@@ -1388,12 +1508,17 @@ class MailActionExecutor:
                 except StagedAttachmentError as exc:
                     raise ProviderDefinitelyRejected(str(exc)) from exc
             else:
-                downloaded = self.archive.download_attachment(
-                    str(reference["message_id"]), str(reference["attachment_id"])
-                )
+                key = (str(reference["message_id"]), str(reference["attachment_id"]))
+                if key in seen_archive:
+                    raise ProviderDefinitelyRejected("duplicate attachment reference")
+                seen_archive.add(key)
+                downloaded = self.archive.download_attachment(*key)
                 content = base64.b64decode(str(downloaded["content_base64"]), validate=True)
                 filename = str(downloaded["filename"])
                 mimetype = str(downloaded["mimetype"])
+            total_attachment_bytes += len(content)
+            if total_attachment_bytes > 15 * 1024 * 1024:
+                raise ProviderDefinitelyRejected("approved attachments exceed total size limit")
             maintype, subtype = mimetype.split("/", 1)
             message.add_attachment(
                 content,
@@ -1473,7 +1598,12 @@ class MailActionExecutor:
             "provider_message_id": str(payload["message_id"]),
         }
         with self._imap(account) as client:
-            return self._locate(client, account.sent_folder, lookup)
+            return self._locate(
+                client,
+                account.sent_folder,
+                lookup,
+                fallback_recent=MAX_RECONCILIATION_FALLBACK_CANDIDATES,
+            )
 
     def _archive_sent_copy(
         self,
@@ -1534,6 +1664,10 @@ class MailActionExecutor:
             message, recipients = self._build_message(payload)
         except ProviderDefinitelyRejected:
             raise
+        except (sqlite3.OperationalError, OSError, CredentialStoreError) as exc:
+            raise ProviderNotAttempted(
+                "local attachment or credential store unavailable before submission"
+            ) from exc
         except Exception as exc:
             raise ProviderDefinitelyRejected("approved message is malformed") from exc
         self._smtp_send(account, message, recipients)
@@ -1551,7 +1685,17 @@ class MailActionExecutor:
                 sent_copy_state = "absent"
         except Exception:
             sent_copy_state = "verification-unavailable"
-        if sent_copy is None and sent_copy_state == "absent":
+        # Microsoft SMTP saves Sent itself. Its copy may appear late or use a
+        # rewritten Message-ID. Appending here creates a second copy, and then
+        # looking up our own append would mask the unverified provider copy.
+        if (
+            sent_copy_state == "absent"
+            and account.mail_provider == "microsoft"
+            and account.smtp_host.casefold()
+            in {"smtp.office365.com", "smtp-mail.outlook.com", "smtp.outlook.com"}
+        ):
+            sent_copy_state = "provider-managed-unverified"
+        elif sent_copy_state == "absent":
             sent_copy_state = self._append_sent_copy(account, message)
             try:
                 sent_copy = self._sent_copy(account, payload)

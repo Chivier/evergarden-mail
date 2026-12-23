@@ -14,9 +14,9 @@ WORKDIR /app
 COPY --chown=10001:10001 . /app
 # The runtime UID is operator-selectable. Source copied from a checkout with
 # umask 077 must remain readable by that UID, not just the image's build owner.
-RUN chmod -R a+rX /app \
-    && python -m pip install uv==0.11.7 \
-    && uv sync --frozen --no-dev
+RUN python -m pip install uv==0.11.7 \
+    && uv sync --frozen --no-dev --no-cache \
+    && chmod -R a+rX /app
 
 ENV PATH="/app/.venv/bin:$PATH"
 ARG EVERGARDEN_SERVICE_VERSION=unversioned

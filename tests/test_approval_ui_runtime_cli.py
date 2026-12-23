@@ -209,6 +209,10 @@ def test_oauth_ui_callback_framework_is_fenced_and_human_admin_only(tmp_path: Pa
     assert disabled.post("/oauth/start/work").status_code == 503
     assert disabled.post("/oauth/device/poll", json={"flow_id": "x" * 32}).status_code == 503
     assert disabled.get("/oauth/callback/microsoft?state=x&code=y").status_code == 503
+    assert (
+        disabled.post("/oauth/callback/microsoft", json={"state": "x", "code": "y"}).status_code
+        == 503
+    )
 
     session_path, token = _admin_session(tmp_path)
     settings = Settings(
@@ -219,6 +223,11 @@ def test_oauth_ui_callback_framework_is_fenced_and_human_admin_only(tmp_path: Pa
     enabled = TestClient(create_app(settings, oauth=FakeOAuth()))
     assert enabled.post("/oauth/start/work").status_code == 401
     assert enabled.post("/oauth/device/poll", json={"flow_id": "x" * 32}).status_code == 401
+    assert enabled.get("/oauth/callback/microsoft?state=x&code=y").status_code == 200
+    assert (
+        enabled.post("/oauth/callback/microsoft", json={"state": "x", "code": "y"}).status_code
+        == 401
+    )
     assert enabled.get("/oauth", follow_redirects=False).status_code == 303
     enabled.cookies.set(SESSION_COOKIE, token)
     assert enabled.get("/oauth").status_code == 200
@@ -252,15 +261,27 @@ def test_oauth_ui_callback_framework_is_fenced_and_human_admin_only(tmp_path: Pa
         ).status_code
         == 400
     )
-    assert enabled.get("/oauth/callback/microsoft?state=x&error=denied").status_code == 400
-    assert enabled.get("/oauth/callback/microsoft?state=x").status_code == 503
-    assert enabled.get("/oauth/callback/microsoft?state=bad&code=y").status_code == 400
-    callback = enabled.get(
-        "/oauth/callback/microsoft?state=x&code=y",
-        follow_redirects=False,
+    callback_path = "/oauth/callback/microsoft"
+    assert enabled.post(callback_path, json={"state": "x", "code": "y"}).status_code == 403
+    headers = {"X-CSRF-Token": csrf}
+    assert (
+        enabled.post(
+            callback_path, json={"state": "x", "error": "denied"}, headers=headers
+        ).status_code
+        == 400
     )
-    assert callback.status_code == 303
-    assert callback.headers["location"].startswith("/oauth?status=authorized")
+    assert enabled.post(callback_path, json={"state": "x"}, headers=headers).status_code == 503
+    assert (
+        enabled.post(callback_path, json={"state": "bad", "code": "y"}, headers=headers).status_code
+        == 400
+    )
+    callback = enabled.post(
+        callback_path,
+        json={"state": "x", "code": "y"},
+        headers=headers,
+    )
+    assert callback.status_code == 200
+    assert callback.json() == {"account": "work", "status": "authorized", "code_seen": True}
 
 
 def test_one_admin_session_unlocks_approval_and_oauth_without_proxy_groups(
@@ -280,7 +301,10 @@ def test_one_admin_session_unlocks_approval_and_oauth_without_proxy_groups(
     assert client.get("/oauth").status_code == 200
     assert client.get("/assets/approval.css").status_code == 200
     client.cookies.clear()
-    assert client.get("/assets/approval.css").status_code == 401
+    assert client.get("/review", follow_redirects=False).status_code == 303
+    assert client.get("/oauth", follow_redirects=False).status_code == 303
+    assert client.get("/assets/oauth.js").status_code == 401
+    assert client.get("/assets/approval.css").status_code == 200
 
 
 def test_mail_runtime_uses_host_store_and_four_account_adapters(

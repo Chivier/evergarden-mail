@@ -99,6 +99,7 @@ def test_settings_are_private_revision_checked_and_loaded_on_restart(
         {"auto_approve": "all,trash"},
         {"log_level": "injected\nvalue"},
         {"log_level": "INVALID"},
+        {"uidplus_move_accounts": "bad alias"},
     ],
 )
 def test_invalid_runtime_configuration_never_overwrites_existing_file(
@@ -159,6 +160,41 @@ def test_mailbox_edit_remove_preserves_other_accounts_and_rejects_invalid_change
         manager.remove("work", expected_revision=changed["revision"], confirmation="other")
     removed = manager.remove("work", expected_revision=changed["revision"], confirmation="work")
     assert removed["accounts"] == [other]
+
+
+def test_oversized_mailbox_changes_preserve_a_readable_inventory(tmp_path: Path) -> None:
+    manager = AccountConfigManager(tmp_path / "config" / "accounts.json")
+    folders = [f"{index:02d}" + "箱" * 240 for index in range(64)]
+    first = manager.add(
+        {
+            **_account(),
+            "folders": folders,
+            "archive_folder": folders[0],
+            "safe_move_folders": folders,
+        },
+        expected_revision=manager.snapshot()["revision"],
+    )
+    both = manager.add(_account("other"), expected_revision=first["revision"])
+    before = manager.path.read_bytes()
+    with pytest.raises(AccountAdminError, match="128 KiB"):
+        manager.update(
+            "other",
+            {"folders": folders, "archive_folder": folders[0], "safe_move_folders": folders},
+            expected_revision=both["revision"],
+        )
+    assert manager.path.read_bytes() == before
+    assert manager.snapshot()["revision"] == both["revision"]
+    with pytest.raises(AccountAdminError, match="128 KiB"):
+        manager.add(
+            {
+                **_account("third"),
+                "folders": folders,
+                "archive_folder": folders[0],
+                "safe_move_folders": folders,
+            },
+            expected_revision=both["revision"],
+        )
+    assert manager.path.read_bytes() == before
 
 
 def test_settings_page_and_mutation_endpoints_require_admin_and_csrf(tmp_path: Path) -> None:
@@ -266,3 +302,46 @@ def test_password_writes_are_encrypted_revision_checked_and_never_echoed(
     assert body["password"] not in bad.text
     client.cookies.clear()
     assert client.get("/oauth/credentials").status_code == 401
+
+
+def test_runtime_settings_validation_and_oauth_callback_origin_check(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    manager = RuntimeSettingsManager(settings)
+    rev = manager.snapshot()["revision"]
+    with pytest.raises(RuntimeSettingsError):
+        manager.update({"schedule_timezone": "Invalid/Zone"}, expected_revision=rev)
+    with pytest.raises(RuntimeSettingsError):
+        manager.update(
+            {"mail_ui_approval_url": "https://mail.example.test/#frag"}, expected_revision=rev
+        )
+
+    mail, _headers = _client(settings)
+    client = TestClient(
+        approval_app(
+            settings,
+            approvals=ApprovalService(ApprovalRepository()),
+            audit_recorder=lambda **kwargs: "",
+        )
+    )
+    client.cookies.update(mail.cookies)
+    oauth_csrf = client.get("/session?surface=oauth").json()["csrf"]
+    cross_origin = client.post(
+        "/oauth/callback/google",
+        json={"state": "s", "code": "c"},
+        headers={
+            "X-CSRF-Token": oauth_csrf,
+            "Origin": "https://evil.example",
+            "X-Forwarded-Host": "evil.example",
+        },
+    )
+    assert cross_origin.status_code == 403
+    multi_proxy = client.post(
+        "/oauth/callback/google",
+        json={"state": "s", "code": "c"},
+        headers={
+            "X-CSRF-Token": oauth_csrf,
+            "Origin": "http://testserver",
+            "X-Forwarded-Host": "testserver, testserver",
+        },
+    )
+    assert multi_proxy.status_code == 503

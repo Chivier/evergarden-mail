@@ -117,6 +117,14 @@ seen() { # from-container, gateway mode, header...
   docker exec "$from" wget -q -O - "${args[@]}" "http://$prefix-gw-$mode:8080/" 2>/dev/null
 }
 
+seen_path() { # from-container, gateway mode, path, header...
+  local from="$1" mode="$2" path="$3"
+  shift 3
+  local args=()
+  for header in "$@"; do args+=(--header "$header"); done
+  docker exec "$from" wget -q -O - "${args[@]}" "http://$prefix-gw-$mode:8080${path}" 2>/dev/null
+}
+
 forged=("X-Forwarded-For: 203.0.113.66" "CF-Connecting-IP: 203.0.113.77" "X-Real-IP: 203.0.113.88")
 
 echo "== direct"
@@ -129,6 +137,8 @@ echo "== proxy (only the proxy container trusted)"
 gateway proxy "$proxy_ip/32"
 check "proxy, chain 'spoof, real' from the trusted proxy" "198.51.100.7" \
   "$(seen "$prefix-proxy" proxy "X-Forwarded-For: 203.0.113.66, 198.51.100.7")"
+check "proxy /mcp forwards real client IP" "198.51.100.7" \
+  "$(seen_path "$prefix-proxy" proxy "/mcp" "X-Forwarded-For: 203.0.113.66, 198.51.100.7")"
 check "proxy, IPv6 client from the trusted proxy" "2001:db8::7" \
   "$(seen "$prefix-proxy" proxy "X-Forwarded-For: 2001:db8::7")"
 check "proxy, forged headers from an untrusted peer" "$outsider_ip" \

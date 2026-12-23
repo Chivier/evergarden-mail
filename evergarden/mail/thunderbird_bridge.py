@@ -5,6 +5,7 @@ import binascii
 import datetime as dt
 import hashlib
 import hmac
+import os
 import secrets
 import sqlite3
 from contextlib import closing
@@ -12,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from evergarden.archive.sqlite_archive import ArchiveWriter
+from evergarden.archive.sqlite_base import _harden_sqlite_files
 from evergarden.audit.redaction import redact_text
 from evergarden.config import Settings
 from evergarden.mail.models import load_account_configs
@@ -170,9 +172,15 @@ class BridgeMailbox:
         if self.path.is_symlink() or self.path.parent.is_symlink():
             raise BridgeError("bridge database path is unsafe")
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        conn = sqlite3.connect(self.path, timeout=5)
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
         self.path.chmod(0o600)
+        conn = sqlite3.connect(self.path, timeout=5)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        _harden_sqlite_files(self.path)
         return conn
 
     def receive(self, client: dict, payload: dict) -> dict:
@@ -212,7 +220,13 @@ class BridgeMailbox:
             # archive insertion, resending repairs the missing receipt instead
             # of dropping the notification or importing the message twice.
             if not self.archive.has_message(record.stable_id, record.account):
-                self.archive.import_unlocated_records([record])
+                try:
+                    self.archive.import_unlocated_records([record])
+                except RuntimeError as exc:
+                    if "historical archive identity already exists" not in str(
+                        exc
+                    ) or not self.archive.has_message(record.stable_id, record.account):
+                        raise
             conn.execute(
                 """INSERT INTO receipts(message_id,account,sender,subject,received_at,notify)
                          VALUES(?,?,?,?,?,?)""",

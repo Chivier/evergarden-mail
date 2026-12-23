@@ -37,6 +37,7 @@ dependencies = [
   "psycopg[binary]>=3.2,<4",
   "PyYAML>=6,<7",
   "uvicorn[standard]>=0.35,<1",
+  "nh3>=0.3.6,<0.4",
 ]
 
 [project.urls]

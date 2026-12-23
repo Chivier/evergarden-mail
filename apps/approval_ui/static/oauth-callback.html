@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title data-i18n="oauth.pageTitle">Connect mailbox · Evergarden</title>
+    <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/tokens.css">
+    <link rel="stylesheet" href="/assets/components.css">
+    <link rel="stylesheet" href="/assets/approval.css">
+    <script src="/assets/i18n.js" defer></script>
+    <script src="/assets/locale-en.js" defer></script>
+    <script src="/assets/locale-zh-CN.js" defer></script>
+    <script src="/assets/http.js" defer></script>
+    <script src="/assets/oauth-callback.js" defer></script>
+  </head>
+  <body class="page">
+    <header class="eg-topbar">
+      <a class="eg-brand" href="/oauth"><img class="eg-logo" src="/assets/logo.svg" alt="" width="30" height="30"><span>Evergarden</span></a>
+      <span class="eg-topbar-title" data-i18n="oauth.eyebrow">Mailbox connection</span>
+      <span class="eg-spacer"></span>
+      <div data-lang-switch></div>
+    </header>
+    <main class="card narrow">
+      <h1 data-i18n="oauth.title">Connect a mailbox</h1>
+      <p id="result" class="result" role="status" data-i18n-live="oauth.completing">Completing mailbox authorization…</p>
+      <a class="button-link secondary" href="/oauth" data-i18n="oauth.restart">Return to mailbox connections</a>
+    </main>
+  </body>
+</html>

@@ -1353,3 +1353,59 @@ def test_sweep_retires_stale_and_duplicate_pending_drafts(fixed_now):
         if d.payload["stable_message_id"] == "b" * 24
     ]
     assert len(remaining_b) == 1
+
+
+def test_dispatcher_per_account_saturation_and_replay_preserves_attempted_at(fixed_now):
+    clock = Clock(fixed_now)
+    service = ApprovalService(ApprovalRepository(), now=clock)
+    gmail_approvals = []
+    for idx in range(4):
+        draft = prepare(service, stable_id=f"a{idx:023d}")
+        gmail_approvals.append(approve(service, draft))
+        clock.advance(seconds=1)
+    outlook_payload = {
+        **payload_for(IntentKind.ARCHIVE, "c" * 24),
+        "account": "outlook",
+        "destination": "Archive",
+    }
+    outlook_draft = service.prepare(kind=IntentKind.ARCHIVE, payload=outlook_payload, actor=AGENT)
+    outlook_approval = approve(service, outlook_draft)
+
+    executed: list[str] = []
+
+    def record(payload, *_args):
+        executed.append(payload["account"])
+        return {}
+
+    dispatcher = make_dispatcher(service, record)
+    summary = dispatcher.run_once(limit=2)
+    assert summary["confirmed"] == 3
+    assert executed.count("gmail") == 2
+    assert executed.count("outlook") == 1
+    assert execution(service, outlook_approval).state is ExecutionState.CONFIRMED
+
+    # Direct replay claim transitions UNKNOWN -> ATTEMPTING while keeping original attempted_at.
+    target = gmail_approvals[2]
+    target_draft = service.repository.get_draft(target.draft_id)
+    assert target_draft is not None
+    initial_at = clock()
+    claimed, is_new = service.repository.claim_execution(
+        approval_id=target.approval_id,
+        draft_id=target_draft.draft_id,
+        kind=target_draft.kind,
+        payload_hash=target_draft.payload_hash,
+        now=initial_at,
+    )
+    assert is_new is True
+    service.repository.transition_execution(
+        target.approval_id,
+        expected=frozenset({ExecutionState.ATTEMPTING}),
+        state=ExecutionState.UNKNOWN,
+        now=initial_at,
+        error_class="TimeoutError",
+    )
+    clock.advance(minutes=11)
+    replayed = service.repository.begin_replay_execution(target.approval_id, now=clock())
+    assert replayed.state is ExecutionState.ATTEMPTING
+    assert replayed.attempt == claimed.attempt + 1
+    assert replayed.attempted_at == initial_at

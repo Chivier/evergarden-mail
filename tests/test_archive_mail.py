@@ -588,8 +588,48 @@ def test_attachment_policy_rejects_mime_spoofing_and_unsafe_office_archives(
         requested_max_bytes=1024,
     ) == ("photo.jpeg", "image/jpeg")
 
+    assert validate_download(
+        filename="12027054.pdf",
+        mimetype="application/octet-stream",
+        content=b"%PDF-1.7 ticket",
+        requested_max_bytes=1024,
+    ) == ("12027054.pdf", "application/pdf")
+    assert validate_download(
+        filename="logo.png",
+        mimetype="image/x-png",
+        content=b"\x89PNG\r\n\x1a\nimage",
+        requested_max_bytes=1024,
+    ) == ("logo.png", "image/png")
+    assert validate_download(
+        filename="invite.ics",
+        mimetype="application/ics",
+        content=b"BEGIN:VCALENDAR",
+        requested_max_bytes=1024,
+    ) == ("invite.ics", "text/calendar")
+    recovered = (
+        ("photo.png", "image/png", b"\xff\xd8\xff\xe0jfif", "image/jpeg"),
+        ("inline", "image/png", b"\xff\xd8\xff\xe0jfif", "image/jpeg"),
+        ("scan", "application/octet-stream", b"\xff\xd8\xff\xe0jfif", "image/jpeg"),
+        ("anim", "", b"GIF89a....", "image/gif"),
+        ("pic", "application/octet-stream", b"RIFF\x00\x00\x00\x00WEBPVP8 ", "image/webp"),
+        ("invite.ics", "application/octet-stream", b"BEGIN:VCALENDAR\r\n", "text/calendar"),
+        ("notes.md", "application/octet-stream", "# 笔记\n".encode(), "text/markdown"),
+    )
+    for filename, mimetype, content, expected in recovered:
+        assert validate_download(
+            filename=filename, mimetype=mimetype, content=content, requested_max_bytes=1024
+        ) == (filename, expected)
+
     rejected = (
         ("data.bin", "application/octet-stream", b"data", "allowlisted"),
+        ("fake.pdf", "application/octet-stream", b"MZ not a pdf", "allowlisted"),
+        ("tool.exe", "application/octet-stream", b"%PDF-", "forbidden"),
+        ("doc.docx", "application/octet-stream", b"not-a-zip", "allowlisted"),
+        ("notes.txt", "application/octet-stream", b"text\x00binary", "allowlisted"),
+        ("notes.txt", "application/octet-stream", b"\xff\xfe bad utf8", "allowlisted"),
+        ("run.sh", "application/octet-stream", b"echo hi", "allowlisted"),
+        ("logo.svg", "image/svg+xml", b"<svg/>", "allowlisted"),
+        ("shot.png", "image/x-png", b"not-png", "PNG"),
         ("report.pdf", "application/pdf", b"not-pdf", "PDF"),
         ("image.png", "image/png", b"not-png", "PNG"),
         ("image.jpeg", "image/jpeg", b"not-jpeg", "JPEG"),
@@ -1711,13 +1751,13 @@ def test_read_sync_reconnects_after_a_folder_timeout(tmp_path: Path) -> None:
         folders=("Slow", "INBOX"),
     )
 
-    with pytest.raises(MailboxSyncIncomplete) as failure:
-        sync.sync_account(account)
-    assert failure.value.result["folders"]["Slow"]["error_class"] == "TimeoutError"
-    # The folder after the timeout runs on a fresh connection and succeeds.
-    assert failure.value.result["folders"]["INBOX"]["status"] == "ok"
+    result = sync.sync_account(account)
+    # Retry the failed folder itself on a fresh session, then continue.
+    assert result["folders"]["Slow"]["status"] == "ok"
+    assert result["folders"]["Slow"]["connection_retries"] == 1
+    assert result["folders"]["INBOX"]["status"] == "ok"
     assert len(clients) == 2
-    assert [call[1] for call in clients[1].calls if call[0] == "select"] == ["INBOX"]
+    assert [call[1] for call in clients[1].calls if call[0] == "select"] == ["Slow", "INBOX"]
 
 
 def test_search_treats_plain_text_with_fts_operators_literally(archive_dir: Path) -> None:
@@ -1726,3 +1766,140 @@ def test_search_treats_plain_text_with_fts_operators_literally(archive_dir: Path
     for query in ("Lunch.", "Lunch's", "Lunch-time", "Lunch & more"):
         assert isinstance(reader.search(query), list), query
     assert [item["subject"] for item in reader.search("Lunch.")] == ["Lunch"]
+
+
+def test_archive_scoping_fts_search_and_attachment_hardening(
+    tmp_path: Path, archive_dir: Path
+) -> None:
+    from apps.mail_ui.message_html import render_message_html
+
+    scoped = ArchiveReader(archive_dir, allowed_accounts={"gmail"})
+    assert scoped.count_messages() == 1
+    assert [item["id"] for item in scoped.list_recent()] == ["a" * 24]
+    assert scoped.search("Lunch") == []
+    with pytest.raises(ValueError, match="not found"):
+        scoped.get_message("b" * 24)
+    with pytest.raises(ValueError, match="not found"):
+        scoped.get_thread("b" * 24)
+
+    unscoped = ArchiveReader(archive_dir)
+    assert len(unscoped.search("Status OR Lunch")) == 2
+    assert [item["id"] for item in unscoped.search("Stat*")] == ["a" * 24]
+
+    writer = ArchiveWriter(tmp_path / "code-archive")
+    writer.upsert(
+        message_record(
+            "c" * 24,
+            account="gmail",
+            subject="Sign-in code",
+            body="Your verification code is 482913. Keep api_key=hidden_key_999 private.",
+        )
+    )
+    code_reader = ArchiveReader(tmp_path / "code-archive")
+    assert code_reader.search("482913") == []
+    assert code_reader.search("482*") == []
+
+    # The authenticated workbench reader strips dangerous markup but keeps readable text intact.
+    rendered = render_message_html(
+        "<p>Code: 482913</p><script>alert(1)</script><img src='https://tracker.test/x'>"
+    )
+    assert "482913" in rendered
+    assert "<script" not in rendered
+    assert "tracker.test" not in rendered
+
+    assert attachment_policy.safe_filename("evil\u202ename.pdf") == "evilname.pdf"
+    for blocked_name, media_type, body in (
+        ("macro.dotm", "application/pdf", b"%PDF-1.4\nok"),
+        ("page.xhtml", "text/plain", b"hello"),
+    ):
+        with pytest.raises(AttachmentPolicyError):
+            validate_download(
+                filename=blocked_name,
+                mimetype=media_type,
+                content=body,
+                requested_max_bytes=1024,
+            )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<Types><Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>',
+        )
+        zf.writestr("word/document.xml", "<w:document/>")
+        zf.writestr("word/vbaProject.bin", b"macro-bytes")
+    with pytest.raises(AttachmentPolicyError):
+        validate_download(
+            filename="report.docx",
+            mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            content=buf.getvalue(),
+            requested_max_bytes=65536,
+        )
+
+    # Relaxed everyday download limits and formats still block executables/bombs.
+    import gzip
+
+    large_pdf = b"%PDF-1.7\n" + b"a" * (6 * 1024 * 1024)
+    assert validate_download(
+        filename="thesis.pdf",
+        mimetype="application/pdf",
+        content=large_pdf,
+        requested_max_bytes=attachment_policy.MAX_DOWNLOAD_BYTES,
+    ) == ("thesis.pdf", "application/pdf")
+
+    normal_zip = io.BytesIO()
+    with zipfile.ZipFile(normal_zip, "w") as zf:
+        zf.writestr("readme.html", "<p>Docs</p>")
+        zf.writestr("data.csv", "a,b\n1,2\n")
+    assert validate_download(
+        filename="bundle.zip",
+        mimetype="application/octet-stream",
+        content=normal_zip.getvalue(),
+        requested_max_bytes=65536,
+    ) == ("bundle.zip", "application/zip")
+
+    bad_zip = io.BytesIO()
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("bin/payload.exe", b"mz")
+    with pytest.raises(AttachmentPolicyError, match="forbidden"):
+        validate_download(
+            filename="bundle.zip",
+            mimetype="application/zip",
+            content=bad_zip.getvalue(),
+            requested_max_bytes=65536,
+        )
+
+    gz_ok = gzip.compress(b"log line\n" * 10)
+    assert validate_download(
+        filename="trace.gz",
+        mimetype="application/x-gzip",
+        content=gz_ok,
+        requested_max_bytes=65536,
+    ) == ("trace.gz", "application/gzip")
+    gz_bomb = gzip.compress(b"0" * (200 * 1024))
+    with pytest.raises(AttachmentPolicyError, match="compression ratio"):
+        validate_download(
+            filename="bomb.gz",
+            mimetype="application/gzip",
+            content=gz_bomb,
+            requested_max_bytes=65536,
+        )
+
+    assert validate_download(
+        filename="forwarded.eml",
+        mimetype="application/octet-stream",
+        content=b"Subject: Hi\r\n\r\nHello",
+        requested_max_bytes=65536,
+    ) == ("forwarded.eml", "message/rfc822")
+    assert validate_download(
+        filename="smime.p7s",
+        mimetype="application/octet-stream",
+        content=b"\x30\x80sig",
+        requested_max_bytes=65536,
+    ) == ("smime.p7s", "application/pkcs7-signature")
+    assert validate_download(
+        filename="signature.asc",
+        mimetype="application/octet-stream",
+        content=b"-----BEGIN PGP SIGNATURE-----\n",
+        requested_max_bytes=65536,
+    ) == ("signature.asc", "application/pgp-signature")

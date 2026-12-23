@@ -158,6 +158,14 @@ def _approve(service: ApprovalService, draft: Draft, **kwargs):
 
 
 def _executor(service: ApprovalService, provider):
+    # The repository checks the lease against the disposable database at claim time.
+    reconcile_runtime_control(
+        service.repository.database_url,
+        host=LEASE.owner_host,
+        active_writer=LEASE.owner_host,
+        writer_epoch=LEASE.writer_epoch,
+        side_effects_enabled=True,
+    )
     return lambda **kwargs: service.execute(**kwargs, fence=FENCE, lease=LEASE, executor=provider)
 
 

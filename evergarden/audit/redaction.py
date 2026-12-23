@@ -7,19 +7,20 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from evergarden.mail.verification_codes import redact_verification_codes
+
 SECRET_KEY_RE = re.compile(
     r"(?i)(access.?token|refresh.?token|authorization|password|client.?secret|"
-    r"credential|cookie|session|app.?password|smtp.?password)"
+    r"credential|cookie|session|app.?password|smtp.?password|api.?key|totp)"
 )
 SECRET_VALUE_RE = re.compile(
-    r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}|"
-    r"((?:(?:access|refresh)[_-]?token|(?:app|smtp)[_-]?password|password|"
-    r"client[_-]?secret|cookie|authorization)\s*[:=]\s*)\S+"
-)
-VERIFICATION_CODE_RE = re.compile(
-    r"(?i)((?:security|verification|one[- ]?time|login|sign[- ]?in|authentication)\s+"
-    r"(?:code|passcode|password)|(?:code|passcode)\s+is|otp|验证码|校验码|認証コード)"
-    r"(\s*(?:is|:|：|-)?\s*)\d{4,8}"  # noqa: RUF001 - full-width punctuation is mail text
+    r"(?i)"
+    r'(authorization["\']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?)(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|\S+)|'
+    r"(\bbearer\s+)[A-Za-z0-9._~+/=-]{8,}|"
+    r"((?:(?:access|refresh)[_-]?token|(?:app|smtp)[_-]?password|api[_-]?key|"
+    r"totp[_-]?(?:secret|seed)|password|client[_-]?secret|cookie)"
+    r'["\']?\s*[:=]\s*)(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|\S+)|'
+    r"([a-z][a-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+@"
 )
 ADDRESS_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 ERROR_DETAIL_LIMIT = 200
@@ -29,12 +30,24 @@ def fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:12]
 
 
-def redact_text(value: str) -> str:
-    redacted = SECRET_VALUE_RE.sub(
-        lambda match: f"{match.group(1) or match.group(2)}[REDACTED]", value
-    )
-    return VERIFICATION_CODE_RE.sub(
-        lambda match: f"{match.group(1)}{match.group(2)}[REDACTED]", redacted
+def redact_secrets(value: str) -> str:
+    cleaned = value.replace("\x00", "")
+
+    def _replace(match: re.Match[str]) -> str:
+        prefix = match.group(1) or match.group(2) or match.group(3)
+        if prefix is not None:
+            return f"{prefix}[REDACTED]"
+        return f"{match.group(4)}[REDACTED]@"
+
+    return SECRET_VALUE_RE.sub(_replace, cleaned)
+
+
+def redact_text(value: str, *, prefix_context: str = "", suffix_context: str = "") -> str:
+    redacted = redact_secrets(value)
+    return redact_verification_codes(
+        redacted,
+        prefix_context=prefix_context.replace("\x00", "") if prefix_context else "",
+        suffix_context=suffix_context.replace("\x00", "") if suffix_context else "",
     )
 
 
@@ -70,13 +83,17 @@ def safe_json(value: Any) -> str:
 
 class RedactingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = redact_text(str(record.msg))
-        if record.args:
-            record.args = (
-                tuple(redact(arg) for arg in record.args)
-                if isinstance(record.args, tuple)
-                else redact(record.args)
-            )
+        try:
+            message = record.getMessage()
+        except (TypeError, ValueError):
+            message = str(record.msg)
+        record.msg = redact_text(message)
+        record.args = ()
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = redact_text(record.exc_text)
+        record.exc_info = None
         return True
 
 

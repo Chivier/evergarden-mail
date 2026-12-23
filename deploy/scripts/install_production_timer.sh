@@ -50,7 +50,7 @@ if [[ ! -f "$evergarden_root/docker-compose.yaml" ]]; then
   exit 1
 fi
 case "$evergarden_root" in
-  *[[:space:]\|\&\;]*)
+  *[[:space:]\|\&\;\\\%\$\'\"\`]*)
     echo "deployment root must not contain whitespace or shell/sed metacharacters" >&2
     exit 1
     ;;
@@ -61,13 +61,17 @@ install -d -m 755 "$units"
 rendered="$(mktemp -d)"
 trap 'rm -rf "$rendered"' EXIT
 changed=0
-for unit in evergarden-production-dispatch.service evergarden-production-dispatch.timer evergarden-dispatch-alarm.service; do
+for unit in evergarden-production-dispatch.service evergarden-production-dispatch.timer evergarden-dispatch-alarm.service evergarden-mail-ui-grant.service evergarden-mail-ui-grant.timer; do
   sed "s|@EVERGARDEN_ROOT@|$evergarden_root|g" "$templates/$unit" >"$rendered/$unit"
   if [[ -e "$units/$unit" ]] && ! cmp -s "$rendered/$unit" "$units/$unit"; then
     if [[ "$force" -ne 1 ]]; then
       echo "$units/$unit exists with different content; kept (use --force to replace)" >&2
       continue
     fi
+  fi
+  if [[ -L "$units/$unit" ]]; then
+    echo "$units/$unit must not be a symlink" >&2
+    exit 1
   fi
   install -m 644 "$rendered/$unit" "$units/$unit"
   changed=1

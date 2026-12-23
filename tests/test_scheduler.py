@@ -169,3 +169,22 @@ def test_sigterm_stops_the_real_process_promptly(tmp_path: Path) -> None:
     process.send_signal(signal.SIGTERM)
     assert process.wait(timeout=10) == 0
     assert "scheduler stopped" in process.stderr.read()
+
+
+def test_touch_creates_private_file_and_refuses_symlinks(tmp_path: Path) -> None:
+    beat = tmp_path / "sub" / "beat"
+    scheduler_module.touch(beat)
+    assert beat.stat().st_mode & 0o777 == 0o600
+
+    target = tmp_path / "target"
+    target.write_text("keep", encoding="utf-8")
+    target.chmod(0o644)
+    old_mtime = 1_000_000_000.0
+    import os
+
+    os.utime(target, (old_mtime, old_mtime))
+    link = tmp_path / "beat-link"
+    link.symlink_to(target)
+    scheduler_module.touch(link)
+    assert target.stat().st_mode & 0o777 == 0o644
+    assert target.stat().st_mtime == old_mtime

@@ -2,17 +2,13 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from email.utils import getaddresses
 from typing import Any
 
 from evergarden.archive.sqlite_archive import ArchiveReader
+from evergarden.audit.redaction import redact_secrets
+from evergarden.mail.verification_codes import code_matches
 
-_CONTEXT = (
-    r"security\s+(?:code|passcode)|verification\s+(?:code|passcode)|"
-    r"one[- ]?time\s+(?:code|passcode|password)|login\s+code|sign[- ]?in\s+code|"
-    r"authentication\s+code|(?:code|passcode)\s+is|otp|验证码|校验码|認証コード"
-)
-_CODE_AFTER = re.compile(rf"(?is)(?:{_CONTEXT}).{{0,80}}?(?<!\d)(\d{{4,8}})(?!\d)")
-_CODE_BEFORE = re.compile(rf"(?is)(?<!\d)(\d{{4,8}})(?!\d).{{0,50}}?(?:{_CONTEXT})")
 _DOMAIN = re.compile(
     r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",
@@ -32,14 +28,31 @@ def _received_at(value: object) -> dt.datetime | None:
     return parsed.replace(tzinfo=parsed.tzinfo or dt.UTC).astimezone(dt.UTC)
 
 
-def _sender_domain(address: object) -> str:
-    raw = str(address or "").strip().casefold()
-    return raw.rsplit("@", 1)[-1] if "@" in raw else ""
+def _sender_domain(candidate: dict[str, Any] | object) -> str:
+    if isinstance(candidate, dict):
+        raw_value = str(candidate.get("sender_raw") or "").strip()
+        email_value = str(candidate.get("sender_email") or "").strip()
+        source = raw_value or email_value
+    else:
+        source = str(candidate or "").strip()
+    if not source:
+        return ""
+    domains: set[str] = set()
+    for _, address in getaddresses([source]):
+        addr = address.strip().casefold()
+        if "@" not in addr or any(ch.isspace() or ch in "<>," for ch in addr):
+            return ""
+        _, _, domain = addr.rpartition("@")
+        if not domain:
+            return ""
+        domains.add(domain)
+    if len(domains) != 1:
+        return ""
+    return next(iter(domains))
 
 
 def _extract(text: str) -> list[str]:
-    matches = [*(_CODE_AFTER.finditer(text)), *(_CODE_BEFORE.finditer(text))]
-    return list(dict.fromkeys(match.group(1) for match in matches))[:3]
+    return list(dict.fromkeys(match.group(1) for match in code_matches(text)))[:3]
 
 
 def find_verification_codes(
@@ -59,22 +72,27 @@ def find_verification_codes(
         raise VerificationCodeError("sender domain filter is malformed")
     current = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
     cutoff = current - dt.timedelta(minutes=minutes)
+    upper = current + dt.timedelta(minutes=5)
     candidates = archive.recent_verification_material(
         account=account,
         since=cutoff.isoformat(timespec="seconds"),
+        before=upper.isoformat(timespec="seconds"),
+        sender_domain=requested_domain or None,
         limit=min(100, max(limit * 5, 20)),
     )
     found: list[dict[str, Any]] = []
     for candidate in candidates:
         received = _received_at(candidate.get("date_received"))
-        if received is None or received < cutoff or received > current + dt.timedelta(minutes=5):
+        if received is None or received < cutoff or received > upper:
             continue
-        domain = _sender_domain(candidate.get("sender_email"))
+        domain = _sender_domain(candidate)
         if requested_domain and not (
             domain == requested_domain or domain.endswith(f".{requested_domain}")
         ):
             continue
-        text = f"{candidate.get('subject') or ''}\n{candidate.get('body_text') or ''}"
+        text = f"{candidate.get('subject') or ''}\n{candidate.get('body_text') or ''}".replace(
+            "\x00", ""
+        )
         codes = _extract(text)
         if not codes:
             continue
@@ -83,7 +101,7 @@ def find_verification_codes(
                 "message_id": candidate["id"],
                 "account": candidate["account"],
                 "sender_domain": domain,
-                "subject": candidate.get("subject") or "",
+                "subject": redact_secrets(str(candidate.get("subject") or "")),
                 "date_received": candidate.get("date_received"),
                 "codes": codes,
             }

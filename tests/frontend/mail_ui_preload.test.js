@@ -12,13 +12,21 @@ function loadApp(fetch) {
   const httpPath = path.resolve(__dirname, "../../apps/shared_static/http.js");
   const source = fs.readFileSync(appPath, "utf8");
   const elements = new Map();
+  const element = () => ({
+    value: "", textContent: "", dataset: {}, children: [],
+    setAttribute() {}, addEventListener() {},
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
+  });
   const context = {
     console,
     AbortController,
     document: {
       addEventListener() {},
+      createElement: element,
+      createDocumentFragment: element,
       getElementById(id) {
-        if (!elements.has(id)) elements.set(id, { textContent: "" });
+        if (!elements.has(id)) elements.set(id, element());
         return elements.get(id);
       },
     },
@@ -38,6 +46,8 @@ function loadApp(fetch) {
   vm.runInContext(`${source}\n;globalThis.__preloadTest = {
     clearMessagePreloads,
     loadCounts,
+    loadMessages,
+    loadOlderMessages,
     element: byId,
     messagePreloadSize: () => messagePreloads.size,
     preloadView,
@@ -62,15 +72,40 @@ test("late counts from an older refresh cannot replace newer mailbox counts", as
   const api = loadApp(() => new Promise((resolve) => pending.push(resolve)));
   const older = api.loadCounts();
   const newer = api.loadCounts();
-  pending[2](response({ count: 2, indexed_count: 2, actionable_count: 2 }));
+  pending[2](response({ count: 2, indexed_count: 2, actionable_count: 2, inbox_backlog: { actionable_count: 35 } }));
   pending[3](response({ count: 3, indexed_count: 3, actionable_count: 1 }));
   await newer;
   pending[0](response({ count: 99 }));
   pending[1](response({ count: 99 }));
   await older;
   assert.equal(api.element("todayCount").textContent, "2");
+  assert.equal(api.element("backlogCount").textContent, "35");
   assert.equal(api.element("unreadCount").textContent, "1");
   assert.match(api.element("unreadCount").title, /本地索引 3/);
+});
+
+test("backlog includes read Inbox mail and follows cursors without changing the cutoff", async () => {
+  const calls = [];
+  const read = { id: "a".repeat(24), account: "work", folder: "Inbox", flags: ["\\seen"] };
+  const unread = { ...read, id: "b".repeat(24), flags: [] };
+  const api = loadApp(async (_url, options) => {
+    const args = JSON.parse(options.body).arguments;
+    calls.push(args);
+    return response(args.cursor
+      ? { items: [read, unread], next_cursor: null }
+      : { items: [read], next_cursor: "page2" });
+  });
+  api.state.view = "backlog";
+  await api.loadMessages();
+  assert.deepEqual(calls[0], {
+    account: null, before: api.viewTarget("today").argumentsValue.since,
+    inbox_only: true, actionable_only: true, limit: 100, paginated: true,
+  });
+  assert.equal(api.element("messageList").children[0].children[0].className, "message-card");
+  await api.loadOlderMessages({ currentTarget: {} });
+  assert.deepEqual(calls[1], { ...calls[0], cursor: "page2" });
+  assert.deepEqual(api.state.messages, [read, unread]);
+  assert.equal(api.state.nextPage, null);
 });
 
 test("today preload coalesces in-flight work and reuses the short-lived result", async () => {

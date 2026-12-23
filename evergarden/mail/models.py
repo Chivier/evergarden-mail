@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-MAX_STORED_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_STORED_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 MAIL_PROVIDERS = frozenset({"gmail", "microsoft", "icloud", "imap"})
 # Well-known provider IMAP endpoints used to auto-detect ``AccountConfig.provider``.

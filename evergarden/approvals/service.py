@@ -466,7 +466,10 @@ class ApprovalService:
         )
         unresolved = (
             self.repository.unresolved_message_ids()
-            if any(item_status == "approved" for *_rest, item_status, _ in shown)
+            if any(
+                item_status in {"approved", "retryable", "awaiting_client"}
+                for *_rest, item_status, _ in shown
+            )
             else set()
         )
         items = []
@@ -476,10 +479,13 @@ class ApprovalService:
             if not isinstance(draft, Draft):
                 draft = row.draft
             item = self._review_packet(draft, status=item_status, include_packet=False)
-            if item_status == "approved" and draft.payload.get("stable_message_id") in unresolved:
+            if (
+                item_status in {"approved", "retryable", "awaiting_client"}
+                and draft.payload.get("stable_message_id") in unresolved
+            ):
                 item["status"] = "blocked"
                 item["reason_code"] = "PROVIDER_OUTCOME_UNKNOWN"
-            item["phase"] = EXECUTION_PHASES[item_status]
+            item["phase"] = EXECUTION_PHASES[item["status"]]
             item["approval"] = self.approval_summary(approval) if approval else None
             item["error_class"] = row.error_class
             item["attempt"] = row.attempt
@@ -533,11 +539,15 @@ class ApprovalService:
             status = "draft_expired"
         else:
             status = "pending_approval"
-        if status == "approved" and draft.payload.get("stable_message_id") in (
-            self.repository.unresolved_message_ids()
-        ):
+        blocked_by_unresolved = (
+            status in {"approved", "retryable", "awaiting_client"}
+            and draft.payload.get("stable_message_id") in self.repository.unresolved_message_ids()
+        )
+        if blocked_by_unresolved:
             status = "blocked"
         result = self._review_packet(draft, status=status, include_packet=include_packet)
+        if blocked_by_unresolved:
+            result["reason_code"] = "PROVIDER_OUTCOME_UNKNOWN"
         result["phase"] = EXECUTION_PHASES.get(status)
         result["queue_position"] = (
             self.repository.queue_position(approval.approval_id, now)
@@ -637,11 +647,6 @@ class ApprovalService:
         current_hash = _canonical_hash(draft.kind, current_payload)
         if current_hash != draft.payload_hash:
             raise ApprovalError("payload changed after preparation")
-        # An account can become receive-only after a durable approval was
-        # issued (e.g. a Thunderbird bridge account gains native sync).
-        # Reject before the claim so the approval is not consumed; removing
-        # the alias from the bridge configuration makes it executable again.
-        self._reject_receive_only(current_payload)
         effect = {
             IntentKind.SEND: SideEffect.SMTP_SEND,
             IntentKind.ARCHIVE: SideEffect.IMAP_MOVE,
@@ -657,6 +662,16 @@ class ApprovalService:
         existing = self.repository.get_execution_for_approval(approval_id)
         resuming = existing is not None and existing.state is not ExecutionState.RETRYABLE
         if not resuming:
+            # An account can become receive-only after a durable approval was
+            # issued (e.g. a Thunderbird bridge account gains native sync).
+            # Reject before the claim so the approval is not consumed.
+            self._reject_receive_only(current_payload)
+            stable_id = current_payload.get("stable_message_id")
+            if stable_id and str(stable_id) in self.repository.unresolved_message_ids():
+                raise ApprovalError(
+                    "an earlier action on this message has an unresolved outcome "
+                    "and must finish first"
+                )
             fence.assert_allowed(effect, lease)
         now = self.now()
         execution, claimed = self.repository.claim_execution(
@@ -665,6 +680,7 @@ class ApprovalService:
             kind=draft.kind,
             payload_hash=current_hash,
             now=now,
+            lease=lease if not resuming else None,
         )
         if not claimed:
             return self._resume_execution(
@@ -782,8 +798,15 @@ class ApprovalService:
         execution: ActionExecution,
         payload: dict,
         executor: ApprovedActionExecutor | Callable[[dict, str], dict],
+        *,
+        lease: LeaseToken | None = None,
     ) -> dict:
         """Re-issue an idempotent operation whose outcome stayed unprovable."""
+        execution = self.repository.begin_replay_execution(
+            execution.approval_id,
+            now=self.now(),
+            lease=lease,
+        )
         try:
             result = self._execute_provider(executor, payload, execution.idempotency_key)
             safe_result = self._safe_provider_result(result)
@@ -839,8 +862,9 @@ class ApprovalService:
         if fence is None or effect is None:
             return False
         try:
+            self._reject_receive_only(payload)
             fence.assert_allowed(effect, lease)
-        except FenceRejected:
+        except (ApprovalError, FenceRejected):
             return False
         return True
 
@@ -909,7 +933,7 @@ class ApprovalService:
                 lease=lease,
                 effect=effect,
             ):
-                return self._replay_execution(execution, payload, executor)
+                return self._replay_execution(execution, payload, executor, lease=lease)
             self.repository.transition_execution(
                 execution.approval_id,
                 expected=frozenset({execution.state}),
@@ -947,7 +971,7 @@ class ApprovalService:
                 lease=lease,
                 effect=effect,
             ):
-                return self._replay_execution(execution, payload, executor)
+                return self._replay_execution(execution, payload, executor, lease=lease)
             self._record_inconclusive(execution, "ReconciliationInconclusive")
             raise ApprovalError(
                 "provider outcome remains unknown; the side effect was not replayed"

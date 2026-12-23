@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 import psycopg
@@ -57,6 +57,12 @@ class DevicePollRequest(BaseModel):
     flow_id: str = Field(min_length=20, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
 
 
+class ProviderCallbackRequest(BaseModel):
+    state: str = Field(min_length=1, max_length=1024)
+    code: str | None = Field(default=None, min_length=1, max_length=8192)
+    error: str | None = Field(default=None, min_length=1, max_length=1024)
+
+
 ASSET_DIR = Path(__file__).with_name("static")
 SHARED_ASSET_DIR = Path(__file__).resolve().parents[1] / "shared_static"
 # Every asset the approval UI serves; the gateway test checks each is routed here.
@@ -65,6 +71,7 @@ APPROVAL_ASSETS = {
     "review.js": (ASSET_DIR / "review.js", "text/javascript"),
     "send.js": (ASSET_DIR / "send.js", "text/javascript"),
     "oauth.js": (ASSET_DIR / "oauth.js", "text/javascript"),
+    "oauth-callback.js": (ASSET_DIR / "oauth-callback.js", "text/javascript"),
     "http.js": (SHARED_ASSET_DIR / "http.js", "text/javascript"),
     "i18n.js": (SHARED_ASSET_DIR / "i18n.js", "text/javascript"),
     "locale-en.js": (SHARED_ASSET_DIR / "locales" / "en.js", "text/javascript"),
@@ -253,7 +260,11 @@ def create_app(
         target = request.url.path
         if request.url.query:
             target = f"{target}?{request.url.query}"
-        return RedirectResponse(url=f"/login?next={quote(target, safe='')}", status_code=303)
+        login_path = f"/login?next={quote(target, safe='')}"
+        if urlsplit(str(request.base_url)).port in {8421, 8010} and settings.mail_ui_approval_url:
+            base = settings.mail_ui_approval_url.rstrip("/")
+            return RedirectResponse(url=f"{base}{login_path}", status_code=303)
+        return RedirectResponse(url=login_path, status_code=303)
 
     def dispatch_info() -> dict:
         row = approvals.repository.dispatcher_status()
@@ -498,10 +509,13 @@ def create_app(
 
     @app.get("/assets/{asset}")
     async def asset(asset: str, request: Request):
-        require_admin(request)
         allowed = APPROVAL_ASSETS
         if asset not in allowed:
             raise HTTPException(status_code=404, detail="asset not found")
+        # The inert callback page must render even if the session expired while
+        # at the provider. These shared assets are already public at the gateway.
+        if asset in {"review.js", "send.js", "oauth.js"}:
+            require_admin(request)
         path, media_type = allowed[asset]
         return FileResponse(path, media_type=media_type)
 
@@ -536,24 +550,44 @@ def create_app(
         }
 
     @app.get("/oauth/callback/{provider}")
-    def provider_callback(
-        request: Request,
-        provider: str,
-        state: str = Query(...),
-        code: str | None = Query(default=None),
-        error: str | None = Query(default=None),
-    ) -> dict:
+    def provider_callback_page(provider: str):
         if provider not in {"microsoft", "google"}:
             raise HTTPException(status_code=404, detail="unknown OAuth provider")
         if not settings.oauth_callback_enabled:
             raise HTTPException(status_code=503, detail="interactive OAuth callback is fenced off")
-        require_admin(request)
-        if error:
+        # A cross-site provider return omits SameSite=Strict cookies. Commit an
+        # inert same-origin document first, then authenticate and redeem by POST.
+        # Never reflect the authorization code or consume state in this GET.
+        return FileResponse(ASSET_DIR / "oauth-callback.html", media_type="text/html")
+
+    @app.post("/oauth/callback/{provider}")
+    def provider_callback(provider: str, body: ProviderCallbackRequest, request: Request) -> dict:
+        if provider not in {"microsoft", "google"}:
+            raise HTTPException(status_code=404, detail="unknown OAuth provider")
+        if not settings.oauth_callback_enabled:
+            raise HTTPException(status_code=503, detail="interactive OAuth callback is fenced off")
+        origin = request.headers.get("origin")
+        if origin:
+            origin_host = urlsplit(origin).netloc.casefold()
+            allowed_hosts = {
+                host
+                for host in (
+                    request.headers.get("host", "").strip().casefold(),
+                    urlsplit(str(request.base_url)).netloc.casefold(),
+                    urlsplit(settings.mail_ui_approval_url or "").netloc.casefold(),
+                )
+                if host
+            }
+            if not origin_host or origin_host not in allowed_hosts:
+                raise HTTPException(status_code=403, detail="cross-origin OAuth callback rejected")
+        current = require_admin(request)
+        require_csrf(request, current)
+        if body.error:
             raise HTTPException(status_code=400, detail="provider authorization was declined")
-        if oauth is None or not code:
+        if oauth is None or not body.code:
             raise HTTPException(status_code=503, detail="OAuth coordinator is unavailable")
         try:
-            result = oauth.callback(state=state, code=code, provider=provider)
+            result = oauth.callback(state=body.state, code=body.code, provider=provider)
         except (OAuthStateError, GoogleIdentityError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except OAuthConfigurationError as exc:
@@ -564,9 +598,7 @@ def create_app(
                 detail="OAUTH_CALLBACK_FAILED: mailbox authorization did not complete; "
                 "open the authorization page again.",
             ) from exc
-        return RedirectResponse(
-            url=f"/oauth?status=authorized&account={result['account']}", status_code=303
-        )
+        return result
 
     @app.post("/oauth/start/{account}")
     def start_provider_oauth(

@@ -118,6 +118,26 @@ def test_error_detail_keeps_provider_wording_without_secrets_or_addresses() -> N
     assert bounded.endswith("...")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Verification code is below: 123456",
+        "123456 is your verification code",
+        "Your one-time password for this sign-in is 123456",
+        "验证码：请填写 123456",  # noqa: RUF001 - exercise full-width punctuation
+        "Security code\nPlease enter 123456 to continue",
+        "123456 認証コード",
+    ],
+)
+def test_every_detectable_verification_code_is_redacted(text: str) -> None:
+    from evergarden.mail.verification import _extract
+
+    assert _extract(text) == ["123456"]
+    assert "123456" not in redact_text(text)
+    assert "123456" not in redact_error_detail(text)
+    assert "[REDACTED]" in redact_text(text)
+
+
 def test_audit_chain_is_redacted_and_tamper_evident() -> None:
     chain = AuditChain()
     first = chain.append(
@@ -148,3 +168,36 @@ def test_privacy_history_scan_uses_only_the_pre_push_object_range() -> None:
         _history_revisions({"PRE_COMMIT_FROM_REF": from_ref})
     with pytest.raises(RuntimeError, match="malformed"):
         _history_revisions({"PRE_COMMIT_FROM_REF": from_ref, "PRE_COMMIT_TO_REF": "--all"})
+
+
+def test_verification_code_boundaries_and_log_filter_redaction() -> None:
+    from evergarden.mail.verification import _extract
+
+    # Date components and mid-word ASCII overlaps are not verification codes.
+    date_text = "Verification code notice: 2026-08-17, 08/17/2026, 2026年08月17日."
+    assert _extract(date_text) == []
+    assert _extract("Please encode 123456 or unicode 654321 safely") == []
+    # Trailing punctuation does not disqualify an actual verification code.
+    assert _extract("Your verification code is 123456.") == ["123456"]
+    assert "123456" not in redact_text("Your verification code is 123456.")
+
+    flt = RedactingFilter()
+    record = logging.LogRecord(
+        "evergarden.test",
+        logging.INFO,
+        __file__,
+        1,
+        "auth=%s key=%s url=%s",
+        (
+            "Authorization: Bearer secret-bearer-token-99",
+            "api_key=supersecret123",
+            "https://user:pass123@mail.example.test/",
+        ),
+        None,
+    )
+    assert flt.filter(record) is True
+    assert record.args == ()
+    rendered = record.getMessage()
+    assert "secret-bearer-token-99" not in rendered
+    assert "supersecret123" not in rendered
+    assert "pass123" not in rendered

@@ -12,6 +12,7 @@ import imaplib
 import json
 import logging
 import re
+import ssl
 import tempfile
 import threading
 import time
@@ -20,8 +21,9 @@ from email.header import decode_header, make_header
 from pathlib import Path
 
 from evergarden.archive.sqlite_archive import ArchiveWriter, StaleMailboxSnapshot
+from evergarden.archive.sqlite_base import open_readonly
 from evergarden.audit.redaction import redact_error_detail
-from evergarden.auth.credential_store import CredentialStore
+from evergarden.auth.credential_store import CredentialStore, CredentialStoreError
 from evergarden.mail.diagnostics import SERVICE_VERSION
 from evergarden.mail.imap_connector import (
     ImapConnector,
@@ -311,15 +313,49 @@ class ReadOnlyMailboxSync:
             result = exc.result
             raise
         except Exception as exc:
-            auth_failed = isinstance(exc, imaplib.IMAP4.error) and (
-                is_transient_auth_rejection(exc)
-                or any(token in str(exc).casefold() for token in ("auth", "login", "credential"))
+            exc_text = f"{type(exc).__name__} {exc}".casefold()
+            auth_failed = (
+                isinstance(exc, CredentialStoreError)
+                or bool(getattr(exc, "reauthorization_required", False))
+                or (
+                    isinstance(exc, imaplib.IMAP4.error)
+                    and (
+                        is_transient_auth_rejection(exc)
+                        or any(token in exc_text for token in ("auth", "login", "credential"))
+                    )
+                )
+                or any(
+                    token in exc_text
+                    for token in (
+                        "oauth",
+                        "invalid_grant",
+                        "reauthorization",
+                        "access_token",
+                        "refresh_token",
+                    )
+                )
             )
-            auth_failed = auth_failed or bool(getattr(exc, "reauthorization_required", False))
             reason = "AUTHENTICATION_FAILED" if auth_failed else "SYNC_FAILED"
             raise
         finally:
-            folders = dict.fromkeys((*account.folders, *(result or {}).get("folders", {})))
+            tracked_folders: list[str] = []
+            hot_path = getattr(self.archive, "hot_path", None)
+            if isinstance(hot_path, Path) and hot_path.is_file():
+                with contextlib.closing(open_readonly(hot_path)) as conn:
+                    has_state = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shadow_sync_state'"
+                    ).fetchone()
+                    if has_state:
+                        tracked_folders = [
+                            str(row[0])
+                            for row in conn.execute(
+                                "SELECT folder FROM shadow_sync_state WHERE account=?",
+                                (account.alias,),
+                            )
+                        ]
+            folders = dict.fromkeys(
+                (*account.folders, *tracked_folders, *(result or {}).get("folders", {}))
+            )
             for folder in folders:
                 detail = (result or {}).get("folders", {}).get(folder, {})
                 ok = bool(detail) and detail.get("status") != "failed"
@@ -347,17 +383,47 @@ class ReadOnlyMailboxSync:
     def _sync_account(self, account: AccountConfig, *, per_folder_limit: int = 500) -> dict:
         if not 1 <= per_folder_limit <= 5000:
             raise ValueError("per-folder sync limit must be between 1 and 5000")
-        client = self.authenticate(account)
+        client = None
         result = {"account": account.alias, "folders": {}, "inserted": 0, "auth": "ok"}
         failures: list[dict[str, str]] = []
-        try:
-            for folder in self._read_folders(client, account):
+
+        def read_with_reconnect(operation):
+            nonlocal client
+            # Retry reads only, on a fresh session. Atomic folder snapshots
+            # leave neither partial mail nor a watermark behind on failure.
+            for attempt in range(2):
+                if client is None:
+                    # Authentication already has its own bounded retry budget.
+                    client = self.authenticate(account)
                 try:
-                    if client is None:
-                        # The previous folder broke the connection; a fresh one
-                        # keeps its undefined protocol state from failing this one.
-                        client = self.authenticate(account)
-                    folder_result = self._sync_folder(client, account, folder, per_folder_limit)
+                    return operation(client), attempt
+                except ssl.SSLCertVerificationError:
+                    _discard_connection(client)
+                    client = None
+                    raise
+                except _CONNECTION_ERRORS as exc:
+                    _discard_connection(client)
+                    client = None
+                    if attempt == 1:
+                        raise
+                    logger.warning(
+                        "IMAP read reconnect account=%s error_class=%s",
+                        account.alias,
+                        type(exc).__name__,
+                    )
+                    time.sleep(2.0)
+            raise AssertionError("unreachable read reconnect")
+
+        try:
+            folders, _ = read_with_reconnect(lambda session: self._read_folders(session, account))
+            for folder in folders:
+                try:
+                    folder_result, retries = read_with_reconnect(
+                        lambda session, folder=folder: self._sync_folder(
+                            session, account, folder, per_folder_limit
+                        )
+                    )
+                    folder_result["connection_retries"] = retries
                 except Exception as exc:
                     failure = {
                         "folder": folder,
@@ -367,9 +433,6 @@ class ReadOnlyMailboxSync:
                     }
                     result["folders"][folder] = failure
                     failures.append(failure)
-                    if client is not None and isinstance(exc, _CONNECTION_ERRORS):
-                        _discard_connection(client)
-                        client = None
                     continue
                 result["folders"][folder] = folder_result
                 result["inserted"] += folder_result["fetched"]
@@ -377,8 +440,9 @@ class ReadOnlyMailboxSync:
             if client is not None:
                 try:
                     client.logout()
-                except (imaplib.IMAP4.error, OSError):
+                except (imaplib.IMAP4.error, OSError, TimeoutError):
                     logger.warning("IMAP logout failed account=%s", account.alias)
+                    _discard_connection(client)
         if failures:
             raise MailboxSyncIncomplete(result, tuple(failures))
         return result
@@ -401,20 +465,39 @@ class ReadOnlyMailboxSync:
         )
         for value in values or []:
             try:
-                if isinstance(value, tuple) and len(value) == 2:
-                    value = value[0].rsplit(b" ", 1)[0] + b" " + value[1]
-                if not isinstance(value, bytes):
-                    raise RuntimeError(f"unrecognized LIST response for {account.alias}")
-                match = re.fullmatch(rb'\((.*?)\)\s+(?:".*?"|NIL)\s+(.*)', value)
-                if not match:
-                    raise RuntimeError(f"unrecognized LIST response for {account.alias}")
-                attributes = match[1].lower().split()
-                if any(attribute in attributes for attribute in (b"\\noselect", b"\\nonexistent")):
+                if value == b"":
                     continue
-                name = match[2].decode("utf-8")
-                if name.startswith('"') and name.endswith('"'):
-                    name = name[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-                folder = _imap_utf7_decode(name)
+                if isinstance(value, tuple) and len(value) == 2:
+                    header_bytes, raw_name = value
+                    if not isinstance(header_bytes, bytes) or not isinstance(raw_name, bytes):
+                        raise RuntimeError(f"unrecognized LIST response for {account.alias}")
+                    header_match = re.fullmatch(
+                        rb'\((.*?)\)\s+(?:"(?:\\.|[^\\"])*"|NIL)\s+\{\d+\}',
+                        header_bytes.strip(),
+                    )
+                    if not header_match:
+                        raise RuntimeError(f"unrecognized LIST response for {account.alias}")
+                    attributes = header_match[1].lower().split()
+                    if any(
+                        attribute in attributes for attribute in (b"\\noselect", b"\\nonexistent")
+                    ):
+                        continue
+                    folder = _imap_utf7_decode(raw_name.decode("utf-8"))
+                else:
+                    if not isinstance(value, bytes):
+                        raise RuntimeError(f"unrecognized LIST response for {account.alias}")
+                    match = re.fullmatch(rb'\((.*?)\)\s+(?:"(?:\\.|[^\\"])*"|NIL)\s+(.*)', value)
+                    if not match:
+                        raise RuntimeError(f"unrecognized LIST response for {account.alias}")
+                    attributes = match[1].lower().split()
+                    if any(
+                        attribute in attributes for attribute in (b"\\noselect", b"\\nonexistent")
+                    ):
+                        continue
+                    name = match[2].decode("utf-8")
+                    if name.startswith('"') and name.endswith('"'):
+                        name = name[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+                    folder = _imap_utf7_decode(name)
             except (RuntimeError, UnicodeDecodeError, ValueError):
                 logger.warning("skipped unreadable LIST entry account=%s", account.alias)
                 continue
@@ -547,6 +630,7 @@ class ReadOnlyMailboxSync:
                 "locations_reactivated": reconciled["reactivated"],
                 "location_flags_updated": reconciled["flags_updated"],
                 "identity_conflicts": reconciled["identity_conflicts"],
+                "identity_variants_preserved": reconciled["identity_variants_preserved"],
             }
 
     def _current_folder_state(
@@ -567,7 +651,7 @@ class ReadOnlyMailboxSync:
             raise RuntimeError(f"UID FLAGS fetch failed for {account}/{folder}")
         current_flags = self._fetch_flag_map(values)
         if set(current_flags) != current_uids:
-            raise RuntimeError(f"UID FLAGS snapshot incomplete for {account}/{folder}")
+            raise StaleMailboxSnapshot(f"UID FLAGS snapshot incomplete for {account}/{folder}")
         return current_uids, current_flags
 
     @staticmethod
@@ -577,7 +661,7 @@ class ReadOnlyMailboxSync:
             or len(data) != 1
             or not str(data[0].decode() if isinstance(data[0], bytes) else data[0]).isdigit()
         ):
-            raise RuntimeError("IMAP server omitted SELECT message count")
+            raise StaleMailboxSnapshot("IMAP server omitted SELECT message count")
         return int(data[0])
 
     @staticmethod
@@ -674,7 +758,9 @@ def _parse_fetch_flags(metadata: str) -> tuple[str, ...]:
 
 
 def _quote_folder(value: str) -> str:
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in value):
+        raise ValueError("invalid IMAP folder name")
     encoded = _imap_utf7_encode(value)
-    if any(character in encoded for character in ' ()"\\'):
+    if not encoded or any(character in encoded for character in ' ()"\\*%{}[]'):
         return '"' + encoded.replace("\\", "\\\\").replace('"', '\\"') + '"'
     return encoded

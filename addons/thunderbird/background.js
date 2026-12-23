@@ -194,7 +194,10 @@ if (typeof module !== "undefined") module.exports = { Bridge, validateConfig };
 if (typeof browser !== "undefined") {
   const bridge = new Bridge(browser);
   browser.messages.onNewMailReceived.addListener((folder, list) => {
-    bridge.newMail(folder, list).catch(() => bridge.status("retrying", 0, msg("receiveFailed")));
+    bridge.newMail(folder, list).catch(async () => {
+      const pending = await bridge.data().then(d => d.queue.length).catch(() => 0);
+      await bridge.status("retrying", pending, msg("receiveFailed"));
+    });
   });
   browser.alarms.onAlarm.addListener(alarm => { if (alarm.name === "evergarden-bridge") void bridge.tick(); });
   browser.runtime.onMessage.addListener(message => {

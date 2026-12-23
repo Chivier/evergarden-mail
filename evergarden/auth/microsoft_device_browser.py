@@ -12,6 +12,7 @@ import datetime as dt
 import logging
 import os
 import re
+import urllib.parse
 from pathlib import Path
 
 from evergarden.auth.mfa_autologin import AutoLoginError, AutoLoginRejected, LoginCredentials
@@ -111,29 +112,53 @@ class PlaywrightDeviceLogin:
             page.wait_for_load_state("networkidle", timeout=10_000)
         page.wait_for_timeout(1_500)
 
+    def _allowed_origin_host(self, url: str) -> str:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").casefold()
+        if (
+            parsed.scheme != "https"
+            or not host
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port not in (None, 443)
+            or not any(host == item or host.endswith("." + item) for item in self.allowed_hosts)
+        ):
+            raise AutoLoginError(
+                f"sign-in left Microsoft for an unsupported host: {host or parsed.scheme or 'unknown'} "
+                "(a federated identity provider must use HTTPS and be listed in "
+                "EVERGARDEN_MFA_EXTRA_ALLOWED_HOSTS)"
+            )
+        return host
+
     def __call__(
         self, *, verification_uri: str, user_code: str, credentials: LoginCredentials
     ) -> None:
         from playwright.sync_api import sync_playwright
 
+        self._allowed_origin_host(verification_uri)
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(
                 headless=self.headless, args=["--disable-dev-shm-usage"]
             )
             try:
                 context = browser.new_context(locale=self.locale)
-                page = context.new_page()
-                page.set_default_timeout(PAGE_TIMEOUT_MS)
                 try:
-                    self._drive(page, verification_uri, user_code, credentials)
-                except AutoLoginError:
-                    self._screenshot(page, "failed")
-                    raise
-                except Exception as exc:
-                    self._screenshot(page, "error")
-                    raise AutoLoginError(
-                        f"browser automation failed: {type(exc).__name__}"
-                    ) from exc
+                    page = context.new_page()
+                    page.set_default_timeout(PAGE_TIMEOUT_MS)
+                    try:
+                        self._drive(page, verification_uri, user_code, credentials)
+                    except AutoLoginError:
+                        self._screenshot(page, "failed")
+                        raise
+                    except Exception as exc:
+                        self._screenshot(page, "error")
+                        raise AutoLoginError(
+                            f"browser automation failed: {type(exc).__name__}"
+                        ) from exc
+                finally:
+                    close_context = getattr(context, "close", None)
+                    if callable(close_context):
+                        close_context()
             finally:
                 browser.close()
 
@@ -144,13 +169,7 @@ class PlaywrightDeviceLogin:
         idle_rounds = 0
         while dt.datetime.now(dt.UTC) < deadline:
             self._settle(page)
-            host = page.url.split("/")[2] if "://" in page.url else ""
-            if not any(host == item or host.endswith("." + item) for item in self.allowed_hosts):
-                raise AutoLoginError(
-                    f"sign-in left Microsoft for an unsupported host: {host} "
-                    "(a federated identity provider must be listed in "
-                    "EVERGARDEN_MFA_EXTRA_ALLOWED_HOSTS)"
-                )
+            self._allowed_origin_host(page.url)
             text = page.inner_text("body")
             if SUCCESS_TEXT.search(text):
                 return
@@ -243,7 +262,8 @@ class PlaywrightDeviceLogin:
             page.click("#idBtn_Back")
             return True
         # An already-known account offered in a picker.
-        tile = f"[data-test-id='{creds.username}'], div[role=button]:has-text('{creds.username}')"
+        escaped_user = creds.username.replace("\\", "\\\\").replace("'", "\\'")
+        tile = f"[data-test-id='{escaped_user}'], div[role=button]:has-text('{escaped_user}')"
         if self._visible(page, tile):
             page.locator(tile).first.click()
             return True

@@ -5,6 +5,7 @@ import binascii
 import datetime as dt
 import hashlib
 import re
+import threading
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -14,15 +15,13 @@ from evergarden.auth.credential_store import (
     CredentialStore,
     CredentialStoreError,
 )
-from evergarden.mail.attachments import (
-    MAX_DOWNLOAD_BYTES,
-    AttachmentPolicyError,
-    validate_download,
-)
+from evergarden.mail.attachments import AttachmentPolicyError, validate_download
 
 RECORD_PREFIX = "draft-attachment:"
+MAX_STAGE_BYTES = 5 * 1024 * 1024
 MAX_ACTIVE_STAGED_ATTACHMENTS = 20
-MAX_BASE64_CHARS = ((MAX_DOWNLOAD_BYTES + 2) // 3) * 4
+MAX_ACTIVE_STAGED_BYTES = 25 * 1024 * 1024
+MAX_BASE64_CHARS = ((MAX_STAGE_BYTES + 2) // 3) * 4
 STAGED_ATTACHMENT_ID = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 )
@@ -45,6 +44,7 @@ class StagedAttachmentStore:
         self.store = store
         self.now = now or (lambda: dt.datetime.now(dt.UTC))
         self.lifetime = lifetime
+        self._lock = threading.Lock()
 
     @staticmethod
     def _record_id(staged_id: str) -> str:
@@ -60,7 +60,7 @@ class StagedAttachmentStore:
             raise StagedAttachmentError("staged attachment expiry is malformed") from exc
         return parsed.replace(tzinfo=parsed.tzinfo or dt.UTC).astimezone(dt.UTC)
 
-    def _active(self) -> list[tuple[str, dict[str, Any], int]]:
+    def _active_locked(self) -> list[tuple[str, dict[str, Any], int]]:
         current = self.now().astimezone(dt.UTC)
         active: list[tuple[str, dict[str, Any], int]] = []
         for item in self.store.metadata():
@@ -74,10 +74,16 @@ class StagedAttachmentStore:
                 continue
             if value.get("consumed") or expired:
                 if not value.get("consumed"):
-                    self._tombstone(record_id, value, version, event="draft-attachment-expired")
+                    self._tombstone_locked(
+                        record_id, value, version, event="draft-attachment-expired"
+                    )
                 continue
             active.append((record_id, value, version))
         return active
+
+    def _active(self) -> list[tuple[str, dict[str, Any], int]]:
+        with self._lock:
+            return self._active_locked()
 
     def stage(self, *, filename: str, mimetype: str, content_base64: str) -> dict[str, Any]:
         if not isinstance(content_base64, str) or len(content_base64) > MAX_BASE64_CHARS:
@@ -91,34 +97,40 @@ class StagedAttachmentStore:
                 filename=filename,
                 mimetype=mimetype,
                 content=content,
-                requested_max_bytes=MAX_DOWNLOAD_BYTES,
+                requested_max_bytes=MAX_STAGE_BYTES,
             )
         except AttachmentPolicyError as exc:
             raise StagedAttachmentError(str(exc)) from exc
-        if len(self._active()) >= MAX_ACTIVE_STAGED_ATTACHMENTS:
-            raise StagedAttachmentError("too many active staged attachments")
-        staged_id = str(uuid.uuid4())
-        now = self.now().astimezone(dt.UTC)
-        value = {
-            "schema_version": 1,
-            "filename": clean_name,
-            "mimetype": media_type,
-            "size": len(content),
-            "sha256": hashlib.sha256(content).hexdigest(),
-            "content_base64": content_base64,
-            "created_at": now.isoformat(timespec="seconds"),
-            "expires_at": (now + self.lifetime).isoformat(timespec="seconds"),
-            "consumed": False,
-        }
-        try:
-            self.store.create_if_absent(
-                self._record_id(staged_id),
-                value=value,
-                event="draft-attachment-staged",
-            )
-        except CredentialStoreError as exc:
-            raise StagedAttachmentError("attachment could not be staged") from exc
-        return {"staged_attachment_id": staged_id, **self._metadata(value)}
+        with self._lock:
+            active = self._active_locked()
+            if len(active) >= MAX_ACTIVE_STAGED_ATTACHMENTS:
+                raise StagedAttachmentError("too many active staged attachments")
+            active_bytes = sum(int(item.get("size") or 0) for _, item, _ in active)
+            if active_bytes + len(content) > MAX_ACTIVE_STAGED_BYTES:
+                raise StagedAttachmentError("staged attachments exceed total storage limit")
+            staged_id = str(uuid.uuid4())
+            now = self.now().astimezone(dt.UTC)
+            value = {
+                "schema_version": 1,
+                "filename": clean_name,
+                "mimetype": media_type,
+                "size": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "content_base64": content_base64,
+                "created_at": now.isoformat(timespec="seconds"),
+                "expires_at": (now + self.lifetime).isoformat(timespec="seconds"),
+                "consumed": False,
+                "bound_drafts": [],
+            }
+            try:
+                self.store.create_if_absent(
+                    self._record_id(staged_id),
+                    value=value,
+                    event="draft-attachment-staged",
+                )
+            except CredentialStoreError as exc:
+                raise StagedAttachmentError("attachment could not be staged") from exc
+            return {"staged_attachment_id": staged_id, **self._metadata(value)}
 
     @staticmethod
     def _metadata(value: dict[str, Any]) -> dict[str, Any]:
@@ -131,12 +143,36 @@ class StagedAttachmentStore:
         }
 
     def describe(self, staged_id: str) -> dict[str, Any]:
-        value = self._get_active(staged_id)[0]
-        return {"staged_attachment_id": staged_id, **self._metadata(value)}
+        with self._lock:
+            value = self._get_active_locked(staged_id)[0]
+            return {"staged_attachment_id": staged_id, **self._metadata(value)}
+
+    def bind_for_draft(self, attachment_ids: list[str], *, draft_id: str) -> None:
+        if len(set(attachment_ids)) != len(attachment_ids):
+            raise StagedAttachmentError("duplicate staged attachment reference")
+        with self._lock:
+            for staged_id in attachment_ids:
+                record_id = self._record_id(staged_id)
+                value, version = self._get_active_locked(staged_id)
+                bound = [
+                    str(item) for item in value.get("bound_drafts", []) if isinstance(item, str)
+                ]
+                if draft_id not in bound:
+                    bound.append(draft_id)
+                    try:
+                        self.store.put_if_version(
+                            record_id,
+                            expected_version=version,
+                            value={**value, "bound_drafts": bound},
+                            event="draft-attachment-bound",
+                        )
+                    except CredentialStoreError as exc:
+                        raise StagedAttachmentError("staged attachment could not be bound") from exc
 
     def content(self, reference: dict[str, Any]) -> tuple[bytes, str, str]:
         staged_id = str(reference.get("staged_attachment_id") or "")
-        value, _version = self._get_active(staged_id)
+        with self._lock:
+            value, _version = self._get_active_locked(staged_id)
         metadata = self._metadata(value)
         for key in ("filename", "mimetype", "size", "sha256"):
             if reference.get(key) != metadata[key]:
@@ -149,7 +185,7 @@ class StagedAttachmentStore:
             raise StagedAttachmentError("staged attachment integrity check failed")
         return content, metadata["filename"], metadata["mimetype"]
 
-    def _get_active(self, staged_id: str) -> tuple[dict[str, Any], int]:
+    def _get_active_locked(self, staged_id: str) -> tuple[dict[str, Any], int]:
         record_id = self._record_id(staged_id)
         try:
             value, version = self.store.get_with_version(record_id)
@@ -163,24 +199,56 @@ class StagedAttachmentStore:
             raise StagedAttachmentError("staged attachment is expired or consumed")
         return value, version
 
-    def consume(self, references: list[dict[str, Any]]) -> None:
+    def _get_active(self, staged_id: str) -> tuple[dict[str, Any], int]:
+        with self._lock:
+            return self._get_active_locked(staged_id)
+
+    def consume(self, references: list[dict[str, Any]], *, draft_id: str | None = None) -> None:
+        ordered_ids: list[str] = []
+        seen: set[str] = set()
         for reference in references:
             staged_id = reference.get("staged_attachment_id")
             if not staged_id:
                 continue
-            record_id = self._record_id(str(staged_id))
-            try:
-                value, version = self._get_active(str(staged_id))
-                self._tombstone(
-                    record_id,
-                    value,
-                    version,
-                    event="draft-attachment-consumed",
-                )
-            except StagedAttachmentError:
-                continue
+            sid = str(staged_id)
+            if sid not in seen:
+                seen.add(sid)
+                ordered_ids.append(sid)
+        with self._lock:
+            for sid in ordered_ids:
+                record_id = self._record_id(sid)
+                try:
+                    value, version = self._get_active_locked(sid)
+                except StagedAttachmentError:
+                    continue
+                bound = [
+                    str(item) for item in value.get("bound_drafts", []) if isinstance(item, str)
+                ]
+                if draft_id is not None and draft_id in bound:
+                    bound.remove(draft_id)
+                elif draft_id is None and len(bound) > 1:
+                    bound.pop(0)
+                else:
+                    bound = []
+                if bound:
+                    try:
+                        self.store.put_if_version(
+                            record_id,
+                            expected_version=version,
+                            value={**value, "bound_drafts": bound},
+                            event="draft-attachment-unbound",
+                        )
+                    except CredentialStoreError:
+                        continue
+                else:
+                    self._tombstone_locked(
+                        record_id,
+                        value,
+                        version,
+                        event="draft-attachment-consumed",
+                    )
 
-    def _tombstone(
+    def _tombstone_locked(
         self, record_id: str, value: dict[str, Any], version: int, *, event: str
     ) -> None:
         tombstone = {
@@ -202,3 +270,9 @@ class StagedAttachmentStore:
             )
         except CredentialStoreError:
             return
+
+    def _tombstone(
+        self, record_id: str, value: dict[str, Any], version: int, *, event: str
+    ) -> None:
+        with self._lock:
+            self._tombstone_locked(record_id, value, version, event=event)

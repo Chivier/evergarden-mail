@@ -74,6 +74,26 @@ async def test_key_verifies_then_stops_verifying_once_revoked(tmp_path: Path) ->
         await verifier.verify(issued["token"])
 
 
+@pytest.mark.asyncio
+async def test_cached_registry_refuses_changed_permissions_and_symlink(tmp_path: Path) -> None:
+    manager = _manager(tmp_path)
+    issued = _issue(manager, "phone", ["mail:read"])
+    verifier = CompatibilityTokenVerifier(
+        manager.path, resource=RESOURCE, issuer=ISSUER, reload=True
+    )
+    assert (await verifier.verify(issued["token"])).client_id == issued["client_id"]
+    manager.path.chmod(0o644)
+    with pytest.raises(InvalidToken):
+        await verifier.verify(issued["token"])
+    manager.path.chmod(0o600)
+    assert (await verifier.verify(issued["token"])).client_id == issued["client_id"]
+    target = manager.path.with_name("relocated.json")
+    manager.path.rename(target)
+    manager.path.symlink_to(target)
+    with pytest.raises(InvalidToken):
+        await verifier.verify(issued["token"])
+
+
 def test_labels_collide_into_distinct_client_ids(tmp_path: Path) -> None:
     manager = _manager(tmp_path)
     first = _issue(manager, "My Laptop!", ["mail:read"])

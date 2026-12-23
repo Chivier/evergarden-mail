@@ -55,7 +55,7 @@ the gateway cannot open a connection to the database. The optional
 | `mail-ui` | Workbench and administrator login. A backend-for-frontend: it calls MCP with its own token, which the browser never sees, and only allows a fixed list of tools. |
 | `approval-ui` | Approval queue, send review, execution log, mailbox OAuth pages. |
 | `mcp` | MCP server. Owns tools, drafts and execution; with `EVERGARDEN_APPROVAL_DISPATCH_ENABLED` it also runs approved drafts in the background. |
-| `scheduler` / `worker` | Runs `config/jobs.yaml` jobs: hourly read-only sync and an OAuth readiness check. |
+| `scheduler` / `worker` | Runs `config/jobs.yaml` jobs: scheduled hourly read-only sync and OAuth readiness check, plus manual rollover and inventory export. |
 | `migrate` | Applies database migrations and records the writer settings, then exits. Runs on every `up`. |
 | `postgres` | Drafts (encrypted), approvals, execution ledger, job leases, writer control. |
 
@@ -69,9 +69,10 @@ the gateway cannot open a connection to the database. The optional
   session cookie is signed, HttpOnly and SameSite=Strict; every state-changing
   request also needs a per-session CSRF token. Only the approval pages
   (`approval-ui`), behind that login, can issue a human approval.
-- **Mail content is data.** Mail and notes are shown as plain text, never as
-  HTML, and nothing in them can change scopes, allowlists, approvals or the
-  write switch.
+- **Mail content is data.** MCP returns redacted plain text; the workbench
+  renders sanitized HTML only inside a sandboxed frame that blocks scripts,
+  forms and remote resources. Nothing in mail or notes can change scopes,
+  allowlists, approvals or the write switch.
 - **Providers** see only the operations an approval allows, after the target
   message's identity has been checked again.
 
@@ -102,7 +103,13 @@ found in its new folder. A changed UIDVALIDITY resets only that folder; a
 missing one fails safe. One failing mailbox or folder does not stop the others,
 and a later run continues where a failed one stopped.
 
-The Sent folder is not synced; `list_sent_metadata` reads its headers live.
+The Sent folder is not synced. `list_sent_metadata` reads its headers live.
+Folder totals, briefing backlog, lists and diagnostics share one location
+snapshot per request. Archive history remains searchable. A current location
+requires the indexed folder, a matching UID epoch and verified identity.
+Ambiguous UIDs, stale evidence, newer sync failures and unresolved execution
+outcomes exclude a message from the actionable total. See
+[Inbox briefings and cleanup](mcp.md#inbox-briefings-and-cleanup).
 A message whose location is missing stays in the archive and is listed under
 **Mail issues and feedback**; a missing location never means the message was
 deleted.
@@ -180,7 +187,7 @@ and in approval order within a mailbox. Without it, the client that prepared
 the draft runs it with the `*_approved` tool. Policy approvals are always run by
 the client.
 
-Every attempt ends in one of three outcomes:
+Every attempt ends in one of four outcomes:
 
 | Outcome | Ledger state | What happens next |
 |---|---|---|
@@ -240,9 +247,15 @@ The approval pages group the detailed states into four phases:
 - Bcc recipients are only in the SMTP envelope, never in the message headers.
 - Before sending, Sent is searched for the Message-ID; an existing copy means
   the message was already sent and it is not sent again.
-- After the provider accepts all recipients, Evergarden checks Sent. If the
-  provider did not save a copy and its absence is certain, Evergarden appends
-  the exact approved message once. A timeout here is resolved by reading only.
+- After SMTP accepts all recipients, Evergarden checks Sent. Microsoft
+  mailboxes using `smtp.office365.com`, `smtp-mail.outlook.com` or
+  `smtp.outlook.com` manage their own Sent copy. A missing exact Message-ID
+  leaves `sent_copy_state` at `provider-managed-unverified`. The service
+  keeps the SMTP acknowledgement and skips IMAP APPEND to avoid a second
+  copy when the server saves late or rewrites the ID. Other transports retain
+  the single APPEND fallback after a successful lookup finds no match.
+  A timeout here is resolved by reading only. Candidate header groups never
+  participate in send verification.
 - From must be one of the mailbox's `send_from_addresses`.
 
 ## Permanent exclusions

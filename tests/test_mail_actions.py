@@ -200,7 +200,8 @@ class FakeIMAP:
                     rows = {}
                 for uid, (raw, _flags) in rows.items():
                     parsed = email.message_from_bytes(raw, policy=email.policy.default)
-                    if str(parsed.get("Message-ID") or "").casefold() == target:
+                    # IMAP HEADER searches are substring matches, not equality.
+                    if target in str(parsed.get("Message-ID") or "").casefold():
                         selected.append(uid)
             return "OK", [" ".join(str(uid) for uid in selected).encode()]
         if command == "FETCH":
@@ -524,6 +525,62 @@ def test_live_sent_metadata_rejects_invalid_bounds_and_provider_search(
     assert provider.smtp_calls == 0
 
 
+def test_sent_header_groups_keep_distinct_ids_and_flag_partial_coverage(tmp_path, monkeypatch):
+    provider, executor, _, _ = _setup(tmp_path)
+    for uid in range(1, 9):
+        raw = _raw_message(message_id=f"<{uid}@example.test>")
+        if uid == 4:
+            raw = raw.replace(b"sender@example.test", b"other@example.test")
+        if uid == 5:
+            raw = raw.replace(b"Mon, 17 Aug 2026 10:00:00 +0000", b"invalid")
+        if uid == 6:
+            raw = raw.replace(b"17 Aug", b"10 Aug")
+        if uid == 7:
+            continue
+        if uid == 8:
+            raw = raw.replace(b"Action source", b"Another subject")
+        provider.mailboxes["Sent"][uid] = (raw, ())
+    original_uid = FakeIMAP.uid
+
+    def split_search(self, command, *args):
+        if command == "SEARCH":
+            return "OK", [b"1 2 3 4", b"8 7 6 5 5"]
+        return original_uid(self, command, *args)
+
+    monkeypatch.setattr(FakeIMAP, "uid", split_search)
+    runtime = object.__new__(MailRuntime)
+    runtime.accounts = (_account(),)
+    runtime.actions = executor
+    report = runtime.list_sent_metadata(
+        "gmail",
+        since=dt.datetime(2026, 8, 16, tzinfo=dt.UTC),
+        before=dt.datetime(2026, 8, 18, tzinfo=dt.UTC),
+        per_account_limit=7,
+        include_summary=True,
+    )
+    rows = report["items"]
+    assert len(rows) == len({row["id"] for row in rows}) == 4
+    assert sorted(row["candidate_group_size"] for row in rows) == [1, 1, 2, 2]
+    assert len({row["candidate_group"] for row in rows}) == 3
+    assert report["completeness_verified"] is False
+    assert report["accounts"] == [
+        {
+            "account": "gmail",
+            "search_uid_count": 8,
+            "examined_uid_count": 7,
+            "truncated": True,
+            "missing_header_count": 1,
+            "invalid_date_count": 1,
+            "outside_window_count": 1,
+            "returned_count": 4,
+            "candidate_group_count": 3,
+            "possible_duplicate_groups": 1,
+        }
+    ]
+    assert provider.move_calls == provider.copy_calls == provider.store_calls == 0
+    assert provider.smtp_calls == provider.append_calls == 0
+
+
 def test_live_sent_metadata_skips_missing_and_invalid_dated_headers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -619,6 +676,41 @@ def test_mail_runtime_combines_live_sent_metadata_without_partial_fallback() -> 
     assert [row["account"] for row in runtime.list_sent_metadata("gmail", **window)] == ["gmail"]
     with pytest.raises(ValueError, match="unknown"):
         runtime.list_sent_metadata("missing", **window)
+
+
+def test_live_sent_metadata_retries_once_on_transient_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider, executor, _reader, _context = _setup(tmp_path)
+    provider.mailboxes["Sent"][3] = (
+        _raw_message(message_id="<sent-retry@example.test>", subject="After retry"),
+        ("\\Seen",),
+    )
+    original_select = FakeIMAP.select
+    attempts = 0
+
+    def flaky_select(self, folder, readonly=False):
+        nonlocal attempts
+        if folder == "Sent":
+            attempts += 1
+            if attempts == 1:
+                raise TimeoutError("transient IMAP read timeout")
+        return original_select(self, folder, readonly=readonly)
+
+    monkeypatch.setattr(FakeIMAP, "select", flaky_select)
+    rows = executor.list_sent_metadata(
+        "gmail",
+        since=dt.datetime(2026, 8, 16, tzinfo=dt.UTC),
+        before=dt.datetime(2026, 8, 18, tzinfo=dt.UTC),
+        limit=10,
+    )
+    assert attempts == 2
+    assert len(rows) == 1
+    assert rows[0]["subject"] == "After retry"
+    assert provider.move_calls == 0
+    assert provider.copy_calls == 0
+    assert provider.store_calls == 0
+    assert provider.smtp_calls == 0
 
 
 def _move_payload(
@@ -758,6 +850,25 @@ def test_send_preserves_bcc_envelope_attachment_message_id_and_sent_copy(tmp_pat
     replay = executor.execute(payload, "k" * 64)
     assert replay["already_applied"] is True
     assert provider.smtp_calls == 1
+
+
+def test_sent_search_candidates_require_exact_message_id(tmp_path: Path) -> None:
+    provider, executor, reader, context = _setup(tmp_path)
+    payload = _send_payload(context, reader, with_attachment=False)
+    # A valid comment in a different message's header can satisfy SEARCH HEADER.
+    provider.mailboxes["Sent"][1] = (
+        _raw_message(
+            message_id="<different@example.test> (reference <approved@evergarden.example.test>)"
+        ),
+        ("\\Seen",),
+    )
+    assert executor.reconcile(payload, "k" * 64) is None
+    assert provider.smtp_calls == 0
+    result = executor.execute(payload, "k" * 64)
+    assert result["already_applied"] is False
+    assert result["sent_copy_verified"] is True
+    assert provider.smtp_calls == 1
+    assert len(provider.mailboxes["Sent"]) == 2
 
 
 def test_send_accepts_only_allowlisted_visible_from_and_uses_it_as_envelope(
@@ -918,6 +1029,30 @@ def test_send_appends_sent_copy_once_when_smtp_does_not_auto_save(tmp_path: Path
     assert replay["already_applied"] is True
     assert provider.smtp_calls == 1
     assert provider.append_calls == 1
+
+
+def test_microsoft_smtp_delayed_sent_copy_is_only_rechecked_read_only(tmp_path):
+    provider, executor, reader, context = _setup(tmp_path, account_alias="outlook")
+    executor.accounts["outlook"] = dataclasses.replace(
+        executor.accounts["outlook"],
+        imap_host="outlook.office365.com",
+        smtp_host="smtp.office365.com",
+    )
+    provider.smtp_defer_sent = True
+    payload = _send_payload(context, reader, with_attachment=False)
+    result = executor.execute(payload, "s" * 64)
+    assert result["status"] == "confirmed"
+    assert result["sent_copy_verified"] is False
+    assert result["sent_copy_state"] == "provider-managed-unverified"
+    assert provider.pending_sent is not None
+    # Identical visible headers with a rewritten Message-ID do not verify a send.
+    raw = provider.pending_sent
+    provider.mailboxes["Sent"][1] = (raw.replace(b"approved@", b"rewritten@"), ())
+    assert executor.reconcile(payload, "s" * 64) is None
+    provider.mailboxes["Sent"][1] = (raw, ())
+    assert executor.reconcile(payload, "s" * 64)["sent_copy_verified"] is True
+    assert provider.smtp_calls == 1
+    assert provider.append_calls == 0
 
 
 def test_move_timeout_reconciles_destination_and_updates_archive(tmp_path: Path) -> None:
@@ -2183,3 +2318,45 @@ def test_flag_confirms_when_exchange_rewrites_the_message_on_store(tmp_path: Pat
     assert "\\Flagged" in provider.mailboxes["INBOX"][7][1]
     # The follow-up reconciliation must also accept the rewritten bytes.
     assert executor.reconcile(payload, "f" * 64)["enabled"] is True
+
+
+def test_same_message_rejects_empty_identity_and_staged_store_bounds_and_refcounts(
+    tmp_path: Path,
+) -> None:
+    from evergarden.mail.actions import _same_message
+
+    assert (
+        _same_message(
+            {"provider_message_id": "", "raw_body_sha256": ""},
+            b"Subject: Empty identity\r\n\r\nbody",
+            folder="INBOX",
+            uid=1,
+            flags=(),
+            raw_size=31,
+        )
+        is False
+    )
+
+    store = CredentialStore(
+        tmp_path / "secrets" / "credentials.db", key=generate_key(), host_id="host-a"
+    )
+    staged = StagedAttachmentStore(store)
+    four_mib = base64.b64encode(b"%PDF-1.4\n" + b"a" * (4 * 1024 * 1024 - 9)).decode("ascii")
+    ids: list[str] = []
+    for idx in range(6):
+        ids.append(
+            staged.stage(
+                filename=f"part-{idx}.pdf", mimetype="application/pdf", content_base64=four_mib
+            )["staged_attachment_id"]
+        )
+    with pytest.raises(StagedAttachmentError, match="limit"):
+        staged.stage(filename="overflow.pdf", mimetype="application/pdf", content_base64=four_mib)
+
+    ref_id = ids[0]
+    staged.bind_for_draft([ref_id], draft_id="draft-a")
+    staged.bind_for_draft([ref_id], draft_id="draft-b")
+    staged.consume([{"staged_attachment_id": ref_id}], draft_id="draft-a")
+    assert staged.describe(ref_id)["staged_attachment_id"] == ref_id
+    staged.consume([{"staged_attachment_id": ref_id}], draft_id="draft-b")
+    with pytest.raises(StagedAttachmentError):
+        staged.describe(ref_id)

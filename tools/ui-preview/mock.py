@@ -113,7 +113,8 @@ def message(index: int) -> dict:
         "flags": [] if index % 3 == 0 else ["\\Seen"],
         "has_attachments": index % 4 == 0,
         "actionable": index != 5,
-        "feedback_url": f"/feedback?message_id={index:024x}",
+        "message_url": f"/?message_id={index:024x}",
+        "feedback_url": f"/feedback?message_id={index:024x}&view=diagnostics",
         "reason_code": "NO_ACTIVE_PROVIDER_LOCATION",
         "location_status": "missing",
     }

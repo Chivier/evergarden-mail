@@ -26,6 +26,7 @@ from evergarden.approvals.service import (
     ProviderNotAttempted,
     ProviderOutcomeUnknown,
 )
+from evergarden.archive.sqlite_archive import ArchiveReader
 from evergarden.audit.redaction import configure_logging, redact_error_detail
 from evergarden.auth.credential_store import read_key_file
 from evergarden.auth.discovery import protected_resource_metadata, protected_resource_metadata_url
@@ -47,8 +48,10 @@ from evergarden.database import (
     writer_action_lease,
 )
 from evergarden.mail.diagnostics import REQUEST_ID, SERVICE_VERSION, LocationActionBlocked
-from evergarden.mail.preferences import MailPreferenceStore
+from evergarden.mail.preferences import MailPreferenceError, MailPreferenceStore
 from evergarden.mail.runtime import MailRuntime, MailSyncBatchError
+from evergarden.mail.staged_attachments import StagedAttachmentError
+from evergarden.mail.verification import VerificationCodeError
 from evergarden.mcp.tools import TOOL_DEFINITIONS, ToolRuntime
 
 JSONRPC_VERSION = "2.0"
@@ -139,7 +142,9 @@ def _default_runtime(settings: Settings) -> tuple[Verifier, ToolRuntime, AuditRe
     # One policy snapshot wires every service; never re-derive account
     # semantics here.
     policy = mail.policy
-    preferences = MailPreferenceStore(mail.store, accounts=policy.accounts)
+    # Keep historical archived mail of disabled accounts readable while policy stops sync & writes.
+    scoped_archive = ArchiveReader(settings.archive_dir, attachment_key=master_key)
+    preferences = MailPreferenceStore(mail.store, accounts=policy.read_accounts)
     approvals = ApprovalService(
         PostgresApprovalRepository(
             settings.database_url,
@@ -184,7 +189,7 @@ def _default_runtime(settings: Settings) -> tuple[Verifier, ToolRuntime, AuditRe
             )
 
     runtime = ToolRuntime(
-        archive=mail.archive_reader,
+        archive=scoped_archive,
         approvals=approvals,
         execute_approved=execute_approved,
         accounts=policy.read_accounts,
@@ -198,6 +203,7 @@ def _default_runtime(settings: Settings) -> tuple[Verifier, ToolRuntime, AuditRe
             since=since,
             before=before,
             per_account_limit=limit,
+            include_summary=True,
         ),
         oauth_status_provider=mail.refresh_readiness,
         preferences=preferences,
@@ -218,6 +224,16 @@ def _default_runtime(settings: Settings) -> tuple[Verifier, ToolRuntime, AuditRe
 
 def _tool_audit_metadata(name: str, required: frozenset[str], arguments: dict) -> dict:
     metadata = {"tool": name, "required_scopes": sorted(required)}
+    if name in {"list_recent", "count_mail"}:
+        # Record the query shape for briefing diagnostics without logging
+        # mailbox names, timestamps, cursors or message data.
+        metadata.update(
+            has_since=bool(arguments.get("since")),
+            has_before=bool(arguments.get("before")),
+            inbox_only=arguments.get("inbox_only") is True,
+            actionable_only=arguments.get("actionable_only") is True,
+            unread_only=arguments.get("unread_only") is True,
+        )
     targets = [
         str(arguments[key])
         for key in ("stable_message_id", "message_id", "draft_id", "approval_id")
@@ -282,7 +298,13 @@ def create_app(
             if dispatch_task is not None:
                 await dispatch_task
 
-    app = FastAPI(title="Evergarden MCP", docs_url=None, redoc_url=None, lifespan=lifespan)
+    app = FastAPI(
+        title="Evergarden MCP",
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
@@ -293,7 +315,7 @@ def create_app(
         response.headers["X-Frame-Options"] = "DENY"
         return response
 
-    @app.get("/healthz")
+    @app.api_route("/healthz", methods=["GET", "HEAD"])
     async def healthz() -> dict:
         return {
             "ok": True,
@@ -312,8 +334,8 @@ def create_app(
             },
         }
 
-    @app.get("/.well-known/oauth-protected-resource")
-    @app.get("/.well-known/oauth-protected-resource/mcp")
+    @app.api_route("/.well-known/oauth-protected-resource", methods=["GET", "HEAD"])
+    @app.api_route("/.well-known/oauth-protected-resource/mcp", methods=["GET", "HEAD"])
     async def oauth_protected_resource() -> dict:
         return metadata
 
@@ -399,6 +421,13 @@ def create_app(
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "evergarden", "version": "0.1.0"},
                     "instructions": (
+                        "Use message_url when linking to an archived email in the browser. "
+                        "Use feedback_url for location diagnostics. "
+                        "For briefings call count_mail with since, inbox_only and actionable_only. "
+                        "Report inbox_backlog separately from new mail, including read messages. "
+                        "Check sync_status before interpreting zero counts. Sent header groups "
+                        "cannot prove send counts or completeness. Never automatically resubmit "
+                        "expired reviews. "
                         "Scoped mail service. Reads and drafts are scope-limited. Every write is "
                         "prepared first (prepare_*/preview_*), which returns an immutable review "
                         "packet. If the result has approval_id and execution_owner 'client', call "
@@ -510,7 +539,14 @@ def create_app(
                         "isError": True,
                     },
                 )
-            except (ApprovalError, TypeError, ValueError) as exc:
+            except (
+                ApprovalError,
+                MailPreferenceError,
+                StagedAttachmentError,
+                VerificationCodeError,
+                TypeError,
+                ValueError,
+            ) as exc:
                 await record_failure("REJECTED", exc)
                 return _jsonrpc_result(
                     request_id,

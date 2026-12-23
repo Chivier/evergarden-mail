@@ -225,6 +225,12 @@ def test_unsafe_revocation_list_fails_closed_and_unrecorded_logout_says_so(
         auth.authenticate(token)
     path.chmod(0o600)
     assert auth.authenticate(token) == session
+    # A warmed cache must recheck access metadata even without a content change.
+    path.chmod(0o644)
+    with pytest.raises(AdminAuthError, match="unreadable"):
+        auth.authenticate(token)
+    path.chmod(0o600)
+    assert auth.authenticate(token) == session
     path.write_text('{"version": 1, "not_before": {"admin": "soon"}}')
     with pytest.raises(AdminAuthError, match="malformed"):
         auth.authenticate(token)

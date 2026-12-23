@@ -83,6 +83,11 @@
     ["data-i18n-title", "title"],
     ["data-i18n-aria-label", "aria-label"],
   ];
+  const COMPACT_QUERY = "(max-width: 620px)";
+
+  function isCompactViewport() {
+    return Boolean(root.matchMedia?.(COMPACT_QUERY)?.matches);
+  }
 
   function applyI18n(scope) {
     const doc = root.document;
@@ -111,6 +116,11 @@
     for (const [attribute, target] of ATTRIBUTES) {
       for (const element of base.querySelectorAll(`[${attribute}]`)) {
         element.setAttribute(target, t(element.getAttribute(attribute)));
+      }
+    }
+    if (isCompactViewport()) {
+      for (const element of base.querySelectorAll("[data-i18n-placeholder-compact]")) {
+        element.setAttribute("placeholder", t(element.getAttribute("data-i18n-placeholder-compact")));
       }
     }
     if (doc?.documentElement) doc.documentElement.lang = locale();
@@ -275,5 +285,6 @@
   const doc = root.document;
   if (doc?.addEventListener) {
     doc.addEventListener("DOMContentLoaded", () => applyI18n());
+    root.matchMedia?.(COMPACT_QUERY)?.addEventListener?.("change", () => applyI18n());
   }
 })(globalThis);

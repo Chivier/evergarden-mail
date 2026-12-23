@@ -95,9 +95,14 @@ class ImapConnector:
                 client.login(account.address, str(record["password"]))
             else:
                 raise UnsupportedAuthKind(f"unsupported auth kind for {account.alias}")
-        except Exception:
-            with contextlib.suppress(Exception):
-                client.logout()
+        except Exception as exc:
+            if not isinstance(exc, (TimeoutError, OSError, imaplib.IMAP4.abort)):
+                with contextlib.suppress(Exception):
+                    client.logout()
+            shutdown = getattr(client, "shutdown", None)
+            if callable(shutdown):
+                with contextlib.suppress(Exception):
+                    shutdown()
             raise
         return client
 

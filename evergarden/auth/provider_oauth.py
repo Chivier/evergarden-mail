@@ -7,6 +7,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import logging
+import os
 import secrets
 import urllib.parse
 from collections.abc import Mapping
@@ -136,8 +137,12 @@ def _parse_expiry(value: Any) -> dt.datetime | None:
 def oauth_record_lock(store: CredentialStore, record_id: str):
     digest = hashlib.sha256(record_id.encode()).hexdigest()[:20]
     path = store.path.parent / f".oauth-{digest}.lock"
-    with path.open("a+") as handle:
-        path.chmod(0o600)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink():
+        raise RuntimeError("OAuth lock path must not be a symlink")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a+") as handle:
+        os.fchmod(handle.fileno(), 0o600)
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             yield

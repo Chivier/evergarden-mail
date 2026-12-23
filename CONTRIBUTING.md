@@ -82,7 +82,8 @@ The architecture and the rules the code keeps are in
   current. Add it to `runtime.env.example` if users are expected to set it.
 - **Frontend**: plain HTML, CSS and JavaScript without dependencies, CDNs,
   inline scripts or remote resources (the Content-Security-Policy forbids
-  them). Mail HTML is never rendered. Every state-changing request needs the
+  them). Mail HTML is only shown sanitized,
+  inside the sandboxed reader frame. Every state-changing request needs the
   CSRF token.
 - **Translations**: every UI string goes through the catalogues in
   `apps/shared_static/locales/`. Add each new key to both `en.js` and

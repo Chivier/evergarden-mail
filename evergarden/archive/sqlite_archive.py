@@ -34,6 +34,8 @@ from evergarden.archive.sqlite_base import (  # noqa: F401
 )
 from evergarden.mail.models import MessageRecord, normalize_message_id
 
+VARIANT_ENVELOPE_PREFIX = b"evergarden:provider-variant:v1\x00"
+
 
 class ArchiveWriter:
     def __init__(
@@ -137,9 +139,239 @@ class ArchiveWriter:
             result["identity_conflicts"] = self._settle_identity_conflicts(
                 conn, account, folder, uid_validity, current_uids, now
             )
+            open_conflicts = {
+                (str(row["uid_validity"]), int(row["uid"]))
+                for row in conn.execute(
+                    "SELECT uid_validity,uid FROM provider_identity_conflicts "
+                    "WHERE account=? AND folder=? AND cleared_at IS NULL",
+                    (account, folder),
+                )
+            }
+            active_observations = {
+                (str(row["uid_validity"]), int(row["uid"]))
+                for row in conn.execute(
+                    "SELECT uid_validity,uid FROM provider_uid_observations "
+                    "WHERE account=? AND folder=? AND active=1",
+                    (account, folder),
+                )
+            }
+            variants = conn.execute(
+                "SELECT rowid,uid_validity,uid,active FROM provider_message_variants "
+                "WHERE account=? AND folder=? ORDER BY preserved_at DESC, rowid DESC",
+                (account, folder),
+            ).fetchall()
+            active_variants = set()
+            seen_live_uid: set[tuple[str, int]] = set()
+            for variant in variants:
+                key = (str(variant["uid_validity"]), int(variant["uid"]))
+                active = (
+                    key[0] == uid_validity
+                    and key[1] in current_uids
+                    and key not in open_conflicts
+                    and key not in active_observations
+                    and key not in seen_live_uid
+                )
+                if active:
+                    seen_live_uid.add(key)
+                    active_variants.add(key[1])
+                if int(bool(variant["active"])) != int(active):
+                    conn.execute(
+                        "UPDATE provider_message_variants SET active=? WHERE rowid=?",
+                        (int(active), variant["rowid"]),
+                    )
+            result["identity_variants_preserved"] = len(active_variants)
             if last_uid is not None:
                 self._set_sync_state(conn, account, folder, uid_validity, last_uid)
             return result
+
+    @staticmethod
+    def _variant_aad(evidence: Mapping) -> bytes:
+        return json.dumps(
+            [
+                "evergarden:provider-variant:v1",
+                *(
+                    evidence[key]
+                    for key in (
+                        "account",
+                        "folder",
+                        "uid_validity",
+                        "uid",
+                        "stable_id",
+                        "provider_raw_body_sha256",
+                        "archive_raw_body_sha256",
+                    )
+                ),
+            ],
+            separators=(",", ":"),
+        ).encode()
+
+    def _encode_identity_variant(self, evidence: Mapping, raw: bytes) -> bytes:
+        if self._attachment_cipher is None:
+            raise ValueError("provider variant preservation requires the archive encryption key")
+        if hashlib.sha256(raw).hexdigest() != evidence["provider_raw_body_sha256"]:
+            raise ValueError("provider variant content hash mismatch")
+        nonce = os.urandom(12)
+        return (
+            VARIANT_ENVELOPE_PREFIX
+            + nonce
+            + self._attachment_cipher.encrypt(nonce, raw, self._variant_aad(evidence))
+        )
+
+    def _decode_identity_variant(self, evidence: Mapping) -> bytes:
+        if self._attachment_cipher is None:
+            raise ValueError("provider variant recovery requires the archive encryption key")
+        envelope = bytes(evidence["raw_message"])
+        if not envelope.startswith(VARIANT_ENVELOPE_PREFIX):
+            raise ValueError("provider variant is not an authenticated encrypted envelope")
+        payload = envelope[len(VARIANT_ENVELOPE_PREFIX) :]
+        raw = self._attachment_cipher.decrypt(
+            payload[:12], payload[12:], self._variant_aad(evidence)
+        )
+        if hashlib.sha256(raw).hexdigest() != evidence["provider_raw_body_sha256"]:
+            raise ValueError("provider variant content hash mismatch")
+        return raw
+
+    def export_identity_variant(
+        self,
+        *,
+        account: str,
+        folder: str,
+        uid_validity: str,
+        uid: int,
+        provider_raw_body_sha256: str,
+    ) -> bytes:
+        """Recover a full MIME copy, authenticating both content and provenance."""
+        with closing(open_readonly(self.hot_path)) as conn:
+            evidence = conn.execute(
+                "SELECT * FROM provider_message_variants "
+                "WHERE account=? AND folder=? AND uid_validity=? AND uid=? "
+                "AND provider_raw_body_sha256=?",
+                (account, folder, uid_validity, uid, provider_raw_body_sha256),
+            ).fetchone()
+            if evidence is None:
+                raise KeyError("provider variant not found")
+            return self._decode_identity_variant(evidence)
+
+    def _archived_raw_body_sha256(
+        self, conn: sqlite3.Connection, stable_id: str, account: str
+    ) -> str | None:
+        row = conn.execute(
+            "SELECT raw_body_sha256 FROM messages WHERE id=? AND account=?",
+            (stable_id, account),
+        ).fetchone()
+        if row is not None:
+            return str(row["raw_body_sha256"] or "")
+        for path in self._message_paths():
+            if path == self.hot_path or not path.is_file():
+                continue
+            with closing(open_readonly(path)) as shard:
+                shard_row = shard.execute(
+                    "SELECT raw_body_sha256 FROM messages WHERE id=? AND account=?",
+                    (stable_id, account),
+                ).fetchone()
+                if shard_row is not None:
+                    return str(shard_row["raw_body_sha256"] or "")
+        return None
+
+    def preserve_identity_variant(
+        self,
+        record: MessageRecord,
+        raw: bytes,
+        *,
+        uid_validity: str,
+        expected_version: int,
+    ) -> None:
+        """Resolve a quarantine by retaining both copies, never merging identities.
+
+        Called only after a fresh read-only SELECT/FETCH verifies the UID epoch
+        and a complete raw MIME copy. The original stays byte-for-byte intact;
+        this evidence does not grant a writable locator for that original.
+        """
+        if (
+            not uid_validity
+            or record.uid <= 0
+            or hashlib.sha256(raw).hexdigest() != record.raw_body_sha256
+        ):
+            raise ValueError("invalid provider variant evidence")
+        with self._transaction() as conn:
+            if self._state_version(conn, record.account) != expected_version:
+                raise StaleMailboxSnapshot("mailbox state changed while reading provider variant")
+            conflict = conn.execute(
+                "SELECT * FROM provider_identity_conflicts "
+                "WHERE account=? AND folder=? AND uid_validity=? AND uid=?",
+                (record.account, record.folder, uid_validity, record.uid),
+            ).fetchone()
+            original_hash = self._archived_raw_body_sha256(conn, record.stable_id, record.account)
+            if (
+                conflict is None
+                or original_hash is None
+                or conflict["stable_id"] != record.stable_id
+                or conflict["archive_raw_body_sha256"] != original_hash
+                or original_hash == record.raw_body_sha256
+            ):
+                raise ValueError(
+                    "provider variant no longer matches its quarantined archive identity"
+                )
+            if conn.execute(
+                "SELECT 1 FROM provider_uid_observations "
+                "WHERE account=? AND folder=? AND uid_validity=? AND uid=? AND active=1",
+                (record.account, record.folder, uid_validity, record.uid),
+            ).fetchone():
+                raise ValueError("provider variant already has an active message locator")
+            evidence = {
+                "account": record.account,
+                "folder": record.folder,
+                "uid_validity": uid_validity,
+                "uid": record.uid,
+                "stable_id": record.stable_id,
+                "provider_raw_body_sha256": record.raw_body_sha256,
+                "archive_raw_body_sha256": original_hash,
+            }
+            encrypted = self._encode_identity_variant(evidence, raw)
+            now = _utc_now()
+            conn.execute(
+                "INSERT INTO provider_message_variants("
+                "account,folder,uid_validity,uid,stable_id,provider_raw_body_sha256,"
+                "archive_raw_body_sha256,raw_message,flags,active,preserved_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,1,?) ON CONFLICT DO NOTHING",
+                (
+                    record.account,
+                    record.folder,
+                    uid_validity,
+                    record.uid,
+                    record.stable_id,
+                    record.raw_body_sha256,
+                    original_hash,
+                    encrypted,
+                    json.dumps(record.flags),
+                    now,
+                ),
+            )
+            saved = conn.execute(
+                "SELECT * FROM provider_message_variants "
+                "WHERE account=? AND folder=? AND uid_validity=? AND uid=? "
+                "AND provider_raw_body_sha256=?",
+                (record.account, record.folder, uid_validity, record.uid, record.raw_body_sha256),
+            ).fetchone()
+            if (
+                self._decode_identity_variant(saved) != raw
+                or saved["archive_raw_body_sha256"] != original_hash
+            ):
+                raise ValueError("immutable provider variant evidence mismatch")
+            conn.execute(
+                "UPDATE provider_identity_conflicts SET provider_raw_body_sha256=?,"
+                "last_seen_at=?,cleared_at=? "
+                "WHERE account=? AND folder=? AND uid_validity=? AND uid=?",
+                (
+                    record.raw_body_sha256,
+                    now,
+                    now,
+                    record.account,
+                    record.folder,
+                    uid_validity,
+                    record.uid,
+                ),
+            )
 
     @staticmethod
     def _quarantine_identity_conflict(
@@ -149,6 +381,29 @@ class ArchiveWriter:
         now: str,
     ) -> None:
         record = conflict.record
+        # Only exact, explicitly preserved evidence may settle this copy.
+        # Similarity of text or Message-ID alone never establishes equivalence.
+        preserved = conn.execute(
+            "SELECT 1 FROM provider_message_variants "
+            "WHERE account=? AND folder=? AND uid_validity=? AND uid=? "
+            "AND stable_id=? AND provider_raw_body_sha256=? AND archive_raw_body_sha256=?",
+            (
+                record.account,
+                record.folder,
+                uid_validity,
+                record.uid,
+                record.stable_id,
+                record.raw_body_sha256,
+                conflict.archive_raw_body_sha256,
+            ),
+        ).fetchone()
+        if preserved:
+            conn.execute(
+                "UPDATE provider_identity_conflicts SET cleared_at=? "
+                "WHERE account=? AND folder=? AND uid_validity=? AND uid=?",
+                (now, record.account, record.folder, uid_validity, record.uid),
+            )
+            return
         conn.execute(
             """
             INSERT INTO provider_identity_conflicts(
@@ -322,6 +577,12 @@ class ArchiveWriter:
         now = _utc_now()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            for stable_id, account in identities:
+                if conn.execute(
+                    "SELECT 1 FROM messages WHERE id=? AND account=?",
+                    (stable_id, account),
+                ).fetchone():
+                    raise RuntimeError("historical archive identity already exists")
             for record in records:
                 conn.execute(
                     """
@@ -407,6 +668,15 @@ class ArchiveWriter:
                 ),
             )
             if attachment.content is not None and self._attachment_cipher is not None:
+                existing_att = conn.execute(
+                    "SELECT mimetype FROM attachments WHERE id=?",
+                    (attachment_id,),
+                ).fetchone()
+                stored_mimetype = (
+                    str(existing_att["mimetype"] or attachment.mimetype)
+                    if existing_att is not None
+                    else attachment.mimetype
+                )
                 content_hash = hashlib.sha256(attachment.content).hexdigest()
                 nonce = os.urandom(12)
                 ciphertext = self._attachment_cipher.encrypt(
@@ -415,7 +685,7 @@ class ArchiveWriter:
                     _attachment_aad(
                         attachment_id,
                         record.stable_id,
-                        attachment.mimetype,
+                        stored_mimetype,
                         attachment.size,
                     ),
                 )
@@ -690,14 +960,19 @@ class ArchiveWriter:
             "sender_name",
             "sender_email",
             "list_id",
-            "subject",
             "in_reply_to",
-            "body_text",
-            "body_html",
         )
         if any(
             str(existing[field] or "") != str(getattr(record, field) or "")
             for field in exact_fields
+            if field in existing_fields
+        ):
+            return False
+        text_fields = ("subject", "body_text", "body_html")
+        if any(
+            str(existing[field] or "").replace("\r\n", "\n").replace("\r", "\n")
+            != str(getattr(record, field) or "").replace("\r\n", "\n").replace("\r", "\n")
+            for field in text_fields
             if field in existing_fields
         ):
             return False
@@ -950,13 +1225,12 @@ class ArchiveWriter:
         }
 
     def sync_state(self, account: str, folder: str) -> tuple[str, int] | None:
-        conn = open_writer(self.hot_path)
-        row = conn.execute(
-            "SELECT uid_validity,last_uid FROM shadow_sync_state WHERE account=? AND folder=?",
-            (account, folder),
-        ).fetchone()
-        conn.close()
-        return (str(row["uid_validity"]), int(row["last_uid"])) if row else None
+        with closing(open_writer(self.hot_path)) as conn:
+            row = conn.execute(
+                "SELECT uid_validity,last_uid FROM shadow_sync_state WHERE account=? AND folder=?",
+                (account, folder),
+            ).fetchone()
+            return (str(row["uid_validity"]), int(row["last_uid"])) if row else None
 
     def known_location_uids(self, account: str, folder: str, uid_validity: str) -> set[int]:
         """Return every provider UID already identified for one mailbox epoch.
@@ -964,8 +1238,8 @@ class ArchiveWriter:
         Destination UIDs are not guaranteed to exceed a folder's existing
         watermark after a provider-side MOVE.  The complete UID snapshot is
         therefore compared with this locator set during every read-only sync.
-        A quarantined identity conflict counts as identified, so it is not
-        fetched again each run; clearing its quarantine row rediscovers it.
+        Quarantined and explicitly preserved variants count as identified.
+        Neither becomes a writable provider locator for the original message.
         """
         if not self.hot_path.is_file():
             return set()
@@ -974,7 +1248,7 @@ class ArchiveWriter:
                 str(row[0])
                 for row in conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
-                    "('provider_uid_observations','provider_identity_conflicts')"
+                    "('provider_uid_observations','provider_identity_conflicts','provider_message_variants')"
                 )
             }
             if "provider_uid_observations" not in tables:
@@ -993,6 +1267,15 @@ class ArchiveWriter:
                     for row in conn.execute(
                         "SELECT uid FROM provider_identity_conflicts "
                         "WHERE account=? AND folder=? AND uid_validity=? AND cleared_at IS NULL",
+                        (account, folder, uid_validity),
+                    )
+                )
+            if "provider_message_variants" in tables:
+                uids.update(
+                    int(row[0])
+                    for row in conn.execute(
+                        "SELECT uid FROM provider_message_variants "
+                        "WHERE account=? AND folder=? AND uid_validity=?",
                         (account, folder, uid_validity),
                     )
                 )
@@ -1067,115 +1350,115 @@ class ArchiveWriter:
         for path in self._message_paths():
             if not path.is_file():
                 continue
-            conn = open_writer(path)
-            now = _utc_now()
-            cursor = conn.execute(
-                "UPDATE messages SET folder=?,uid=?,flags=COALESCE(?,flags),updated_at=? "
-                "WHERE id=? AND account=?",
-                (
-                    destination,
-                    destination_uid or 0,
-                    json.dumps(destination_flags) if destination_flags is not None else None,
-                    now,
-                    stable_id,
-                    account,
-                ),
-            )
-            updated += max(0, int(cursor.rowcount))
-            if not source_preserved:
-                conn.execute(
-                    "INSERT INTO location_events(stable_id,account,folder,reason_code,recorded_at) "
-                    "VALUES (?,?,?,?,?)",
-                    (stable_id, account, source, "PROVIDER_MOVE_CONFIRMED", now),
+            with closing(open_writer(path)) as conn:
+                now = _utc_now()
+                cursor = conn.execute(
+                    "UPDATE messages SET folder=?,uid=?,flags=COALESCE(?,flags),updated_at=? "
+                    "WHERE id=? AND account=?",
+                    (
+                        destination,
+                        destination_uid or 0,
+                        json.dumps(destination_flags) if destination_flags is not None else None,
+                        now,
+                        stable_id,
+                        account,
+                    ),
                 )
-                conn.execute(
-                    """
-                    UPDATE message_locations SET active=0,observed_at=?
-                    WHERE stable_id=? AND account=? AND folder=?
-                    """,
-                    (now, stable_id, account, source),
-                )
-                conn.execute(
-                    "UPDATE provider_uid_observations SET active=0,observed_at=? "
-                    "WHERE stable_id=? AND account=? AND folder=?",
-                    (now, stable_id, account, source),
-                )
-            if destination_uid:
-                message = conn.execute(
-                    "SELECT flags,raw_body_sha256 FROM messages WHERE id=? AND account=?",
-                    (stable_id, account),
-                ).fetchone()
-                if message:
-                    encoded_flags = (
-                        json.dumps(destination_flags)
-                        if destination_flags is not None
-                        else str(message["flags"] or "[]")
+                updated += max(0, int(cursor.rowcount))
+                if not source_preserved:
+                    conn.execute(
+                        "INSERT INTO location_events(stable_id,account,folder,reason_code,recorded_at) "
+                        "VALUES (?,?,?,?,?)",
+                        (stable_id, account, source, "PROVIDER_MOVE_CONFIRMED", now),
                     )
-                    uid_owner = conn.execute(
-                        "SELECT stable_id FROM provider_uid_observations "
-                        "WHERE account=? AND folder=? AND uid_validity=? AND uid=?",
-                        (account, destination, destination_uid_validity, destination_uid),
+                    conn.execute(
+                        """
+                        UPDATE message_locations SET active=0,observed_at=?
+                        WHERE stable_id=? AND account=? AND folder=?
+                        """,
+                        (now, stable_id, account, source),
+                    )
+                    conn.execute(
+                        "UPDATE provider_uid_observations SET active=0,observed_at=? "
+                        "WHERE stable_id=? AND account=? AND folder=?",
+                        (now, stable_id, account, source),
+                    )
+                if destination_uid:
+                    message = conn.execute(
+                        "SELECT flags,raw_body_sha256 FROM messages WHERE id=? AND account=?",
+                        (stable_id, account),
                     ).fetchone()
-                    if uid_owner and str(uid_owner["stable_id"]) != stable_id:
-                        conn.rollback()
-                        conn.close()
-                        raise RuntimeError("confirmed provider UID conflicts with locator history")
-                    conn.execute(
-                        """
-                        INSERT INTO provider_uid_observations(
-                          account,folder,uid_validity,uid,stable_id,flags,
-                          raw_body_sha256,active,observed_at
-                        ) VALUES (?,?,?,?,?,?,?,?,?)
-                        ON CONFLICT(account,folder,uid_validity,uid) DO UPDATE SET
-                          stable_id=excluded.stable_id,
-                          flags=excluded.flags,
-                          raw_body_sha256=excluded.raw_body_sha256,
-                          active=1,
-                          observed_at=excluded.observed_at
-                        """,
-                        (
-                            account,
-                            destination,
-                            destination_uid_validity,
-                            destination_uid,
-                            stable_id,
-                            encoded_flags,
-                            str(message["raw_body_sha256"] or ""),
-                            1,
-                            now,
-                        ),
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO message_locations(
-                          stable_id,account,folder,uid,uid_validity,flags,
-                          raw_body_sha256,active,observed_at
-                        ) VALUES (?,?,?,?,?,?,?,?,?)
-                        ON CONFLICT(stable_id,account,folder) DO UPDATE SET
-                          uid=excluded.uid,
-                          uid_validity=CASE
-                            WHEN excluded.uid_validity<>'' THEN excluded.uid_validity
-                            ELSE message_locations.uid_validity
-                          END,
-                          flags=excluded.flags,
-                          raw_body_sha256=excluded.raw_body_sha256,
-                          active=1,
-                          observed_at=excluded.observed_at
-                        """,
-                        (
-                            stable_id,
-                            account,
-                            destination,
-                            destination_uid,
-                            destination_uid_validity,
-                            encoded_flags,
-                            str(message["raw_body_sha256"] or ""),
-                            1,
-                            now,
-                        ),
-                    )
-            conn.commit()
-            conn.close()
+                    if message:
+                        encoded_flags = (
+                            json.dumps(destination_flags)
+                            if destination_flags is not None
+                            else str(message["flags"] or "[]")
+                        )
+                        uid_owner = conn.execute(
+                            "SELECT stable_id FROM provider_uid_observations "
+                            "WHERE account=? AND folder=? AND uid_validity=? AND uid=?",
+                            (account, destination, destination_uid_validity, destination_uid),
+                        ).fetchone()
+                        if uid_owner and str(uid_owner["stable_id"]) != stable_id:
+                            conn.rollback()
+                            raise RuntimeError(
+                                "confirmed provider UID conflicts with locator history"
+                            )
+                        conn.execute(
+                            """
+                            INSERT INTO provider_uid_observations(
+                              account,folder,uid_validity,uid,stable_id,flags,
+                              raw_body_sha256,active,observed_at
+                            ) VALUES (?,?,?,?,?,?,?,?,?)
+                            ON CONFLICT(account,folder,uid_validity,uid) DO UPDATE SET
+                              stable_id=excluded.stable_id,
+                              flags=excluded.flags,
+                              raw_body_sha256=excluded.raw_body_sha256,
+                              active=1,
+                              observed_at=excluded.observed_at
+                            """,
+                            (
+                                account,
+                                destination,
+                                destination_uid_validity,
+                                destination_uid,
+                                stable_id,
+                                encoded_flags,
+                                str(message["raw_body_sha256"] or ""),
+                                1,
+                                now,
+                            ),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO message_locations(
+                              stable_id,account,folder,uid,uid_validity,flags,
+                              raw_body_sha256,active,observed_at
+                            ) VALUES (?,?,?,?,?,?,?,?,?)
+                            ON CONFLICT(stable_id,account,folder) DO UPDATE SET
+                              uid=excluded.uid,
+                              uid_validity=CASE
+                                WHEN excluded.uid_validity<>'' THEN excluded.uid_validity
+                                ELSE message_locations.uid_validity
+                              END,
+                              flags=excluded.flags,
+                              raw_body_sha256=excluded.raw_body_sha256,
+                              active=1,
+                              observed_at=excluded.observed_at
+                            """,
+                            (
+                                stable_id,
+                                account,
+                                destination,
+                                destination_uid,
+                                destination_uid_validity,
+                                encoded_flags,
+                                str(message["raw_body_sha256"] or ""),
+                                1,
+                                now,
+                            ),
+                        )
+                conn.commit()
         if not updated:
             raise ValueError("message not found while updating provider-confirmed location")
         return updated
@@ -1193,24 +1476,24 @@ class ArchiveWriter:
         for path in self._message_paths():
             if not path.is_file():
                 continue
-            conn = open_writer(path)
-            cursor = conn.execute(
-                "UPDATE messages SET flags=?,updated_at=? WHERE id=? AND account=?",
-                (encoded, _utc_now(), stable_id, account),
-            )
-            updated += max(0, int(cursor.rowcount))
-            conn.execute(
-                "UPDATE message_locations SET flags=?,observed_at=? "
-                "WHERE stable_id=? AND account=? AND active=1",
-                (encoded, _utc_now(), stable_id, account),
-            )
-            conn.execute(
-                "UPDATE provider_uid_observations SET flags=?,observed_at=? "
-                "WHERE stable_id=? AND account=? AND active=1",
-                (encoded, _utc_now(), stable_id, account),
-            )
-            conn.commit()
-            conn.close()
+            with closing(open_writer(path)) as conn:
+                now = _utc_now()
+                cursor = conn.execute(
+                    "UPDATE messages SET flags=?,updated_at=? WHERE id=? AND account=?",
+                    (encoded, now, stable_id, account),
+                )
+                updated += max(0, int(cursor.rowcount))
+                conn.execute(
+                    "UPDATE message_locations SET flags=?,observed_at=? "
+                    "WHERE stable_id=? AND account=? AND active=1",
+                    (encoded, now, stable_id, account),
+                )
+                conn.execute(
+                    "UPDATE provider_uid_observations SET flags=?,observed_at=? "
+                    "WHERE stable_id=? AND account=? AND active=1",
+                    (encoded, now, stable_id, account),
+                )
+                conn.commit()
         if not updated:
             raise ValueError("message not found while updating provider-confirmed flags")
         return updated
@@ -1230,28 +1513,27 @@ class ArchiveWriter:
         for path in self._message_paths():
             if not path.is_file():
                 continue
-            conn = open_writer(path)
-            now = _utc_now()
-            location_cursor = conn.execute(
-                "UPDATE message_locations SET flags=?,observed_at=? "
-                "WHERE stable_id=? AND account=? AND folder=? AND uid=? AND active=1",
-                (encoded, now, stable_id, account, folder, uid),
-            )
-            observation_cursor = conn.execute(
-                "UPDATE provider_uid_observations SET flags=?,observed_at=? "
-                "WHERE stable_id=? AND account=? AND folder=? AND uid=? AND active=1",
-                (encoded, now, stable_id, account, folder, uid),
-            )
-            message_cursor = conn.execute(
-                "UPDATE messages SET flags=?,updated_at=? "
-                "WHERE id=? AND account=? AND folder=? AND uid=?",
-                (encoded, now, stable_id, account, folder, uid),
-            )
-            updated += max(0, int(location_cursor.rowcount))
-            updated += max(0, int(observation_cursor.rowcount))
-            updated += max(0, int(message_cursor.rowcount))
-            conn.commit()
-            conn.close()
+            with closing(open_writer(path)) as conn:
+                now = _utc_now()
+                location_cursor = conn.execute(
+                    "UPDATE message_locations SET flags=?,observed_at=? "
+                    "WHERE stable_id=? AND account=? AND folder=? AND uid=? AND active=1",
+                    (encoded, now, stable_id, account, folder, uid),
+                )
+                observation_cursor = conn.execute(
+                    "UPDATE provider_uid_observations SET flags=?,observed_at=? "
+                    "WHERE stable_id=? AND account=? AND folder=? AND uid=? AND active=1",
+                    (encoded, now, stable_id, account, folder, uid),
+                )
+                message_cursor = conn.execute(
+                    "UPDATE messages SET flags=?,updated_at=? "
+                    "WHERE id=? AND account=? AND folder=? AND uid=?",
+                    (encoded, now, stable_id, account, folder, uid),
+                )
+                updated += max(0, int(location_cursor.rowcount))
+                updated += max(0, int(observation_cursor.rowcount))
+                updated += max(0, int(message_cursor.rowcount))
+                conn.commit()
         if not updated:
             raise ValueError("provider location not found while updating confirmed flags")
         return updated
@@ -1298,108 +1580,109 @@ class ArchiveWriter:
 
     def rollover_copy_only(self, *, scheduled_slot: str, cutoff: dt.date) -> dict[str, Any]:
         """Copy settled rows to year shards without deleting the hot source."""
-        hot = open_writer(self.hot_path)
-        existing = hot.execute(
-            "SELECT copied_count,source_hash FROM shadow_rollover_ledger WHERE scheduled_slot=?",
-            (scheduled_slot,),
-        ).fetchone()
-        if existing:
-            hot.close()
-            return {
-                "copied": int(existing["copied_count"]),
-                "source_hash": existing["source_hash"],
-                "replayed": True,
-            }
-        rows = hot.execute(
-            "SELECT * FROM messages WHERE substr(date_received,1,10) < ? ORDER BY id",
-            (cutoff.isoformat(),),
-        ).fetchall()
-        digest = hashlib.sha256("\n".join(str(row["id"]) for row in rows).encode()).hexdigest()
-        copied = 0
-        by_year: dict[str, list[sqlite3.Row]] = {}
-        for row in rows:
-            year = str(row["date_received"] or "")[:4]
-            if not re.fullmatch(r"(?:19|20)\d{2}", year):
-                continue
-            by_year.setdefault(year, []).append(row)
-        columns = [row[1] for row in hot.execute("PRAGMA table_info(messages)")]
-        placeholders = ",".join("?" for _ in columns)
-        for year, year_rows in by_year.items():
-            year_conn = open_writer(self.data_dir / f"mail-{year}.db")
-            before_count = int(year_conn.execute("SELECT count(*) FROM messages").fetchone()[0])
-            # Identifiers come only from our own fixed SQLite schema.
-            year_conn.executemany(
-                f"INSERT OR IGNORE INTO messages({','.join(columns)}) VALUES ({placeholders})",  # noqa: S608
-                [tuple(row[column] for column in columns) for row in year_rows],
-            )
-            message_ids = [str(row["id"]) for row in year_rows]
-            for offset in range(0, len(message_ids), 400):
-                batch = message_ids[offset : offset + 400]
-                marks = ",".join("?" for _ in batch)
-                attachments = hot.execute(
-                    f"SELECT id,message_id,filename,mimetype,size FROM attachments "  # noqa: S608
-                    f"WHERE message_id IN ({marks})",
-                    batch,
-                ).fetchall()
-                year_conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO attachments(id,message_id,filename,mimetype,size)
-                    VALUES (?,?,?,?,?)
-                    """,
-                    [tuple(item) for item in attachments],
-                )
-                locations = hot.execute(
-                    f"SELECT stable_id,account,folder,uid,uid_validity,flags,"  # noqa: S608
-                    f"raw_body_sha256,active,observed_at FROM message_locations "
-                    f"WHERE stable_id IN ({marks})",
-                    batch,
-                ).fetchall()
-                year_conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO message_locations(
-                      stable_id,account,folder,uid,uid_validity,flags,
-                      raw_body_sha256,active,observed_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?)
-                    """,
-                    [tuple(item) for item in locations],
-                )
-                provider_uids = hot.execute(
-                    f"SELECT account,folder,uid_validity,uid,stable_id,flags,"  # noqa: S608
-                    f"raw_body_sha256,active,observed_at FROM provider_uid_observations "
-                    f"WHERE stable_id IN ({marks})",
-                    batch,
-                ).fetchall()
-                year_conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO provider_uid_observations(
-                      account,folder,uid_validity,uid,stable_id,flags,
-                      raw_body_sha256,active,observed_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?)
-                    """,
-                    [tuple(item) for item in provider_uids],
-                )
-                attachment_ids = [str(item["id"]) for item in attachments]
-                if attachment_ids:
-                    attachment_marks = ",".join("?" for _ in attachment_ids)
-                    blob_query = f"SELECT attachment_id,message_id,nonce,ciphertext,content_sha256,content_size,stored_at FROM attachment_blobs WHERE attachment_id IN ({attachment_marks})"  # noqa: S608 - placeholders are generated internally
-                    blobs = hot.execute(blob_query, attachment_ids).fetchall()
-                    year_conn.executemany(
-                        """
-                        INSERT OR IGNORE INTO attachment_blobs(
-                          attachment_id,message_id,nonce,ciphertext,content_sha256,
-                          content_size,stored_at
-                        ) VALUES (?,?,?,?,?,?,?)
-                        """,
-                        [tuple(item) for item in blobs],
+        with closing(open_writer(self.hot_path)) as hot:
+            existing = hot.execute(
+                "SELECT copied_count,source_hash FROM shadow_rollover_ledger WHERE scheduled_slot=?",
+                (scheduled_slot,),
+            ).fetchone()
+            if existing:
+                return {
+                    "copied": int(existing["copied_count"]),
+                    "source_hash": existing["source_hash"],
+                    "replayed": True,
+                }
+            rows = hot.execute(
+                "SELECT * FROM messages WHERE substr(date_received,1,10) < ? ORDER BY id",
+                (cutoff.isoformat(),),
+            ).fetchall()
+            digest = hashlib.sha256("\n".join(str(row["id"]) for row in rows).encode()).hexdigest()
+            copied = 0
+            by_year: dict[str, list[sqlite3.Row]] = {}
+            for row in rows:
+                year = str(row["date_received"] or "")[:4]
+                if not re.fullmatch(r"(?:19|20)\d{2}", year):
+                    continue
+                by_year.setdefault(year, []).append(row)
+            columns = [row[1] for row in hot.execute("PRAGMA table_info(messages)")]
+            placeholders = ",".join("?" for _ in columns)
+            for year, year_rows in by_year.items():
+                with closing(open_writer(self.data_dir / f"mail-{year}.db")) as year_conn:
+                    before_count = int(
+                        year_conn.execute("SELECT count(*) FROM messages").fetchone()[0]
                     )
-            after_count = int(year_conn.execute("SELECT count(*) FROM messages").fetchone()[0])
-            copied += after_count - before_count
-            year_conn.commit()
-            year_conn.close()
-        hot.execute(
-            "INSERT INTO shadow_rollover_ledger VALUES (?,?,?,?,?)",
-            (scheduled_slot, cutoff.isoformat(), copied, digest, _utc_now()),
-        )
-        hot.commit()
-        hot.close()
-        return {"copied": copied, "source_hash": digest, "replayed": False}
+                    # Identifiers come only from our own fixed SQLite schema.
+                    year_conn.executemany(
+                        f"INSERT OR IGNORE INTO messages({','.join(columns)}) VALUES ({placeholders})",  # noqa: S608
+                        [tuple(row[column] for column in columns) for row in year_rows],
+                    )
+                    message_ids = [str(row["id"]) for row in year_rows]
+                    for offset in range(0, len(message_ids), 400):
+                        batch = message_ids[offset : offset + 400]
+                        marks = ",".join("?" for _ in batch)
+                        attachments = hot.execute(
+                            f"SELECT id,message_id,filename,mimetype,size FROM attachments "  # noqa: S608
+                            f"WHERE message_id IN ({marks})",
+                            batch,
+                        ).fetchall()
+                        year_conn.executemany(
+                            """
+                            INSERT OR IGNORE INTO attachments(id,message_id,filename,mimetype,size)
+                            VALUES (?,?,?,?,?)
+                            """,
+                            [tuple(item) for item in attachments],
+                        )
+                        locations = hot.execute(
+                            f"SELECT stable_id,account,folder,uid,uid_validity,flags,"  # noqa: S608
+                            f"raw_body_sha256,active,observed_at FROM message_locations "
+                            f"WHERE stable_id IN ({marks})",
+                            batch,
+                        ).fetchall()
+                        year_conn.executemany(
+                            """
+                            INSERT OR IGNORE INTO message_locations(
+                              stable_id,account,folder,uid,uid_validity,flags,
+                              raw_body_sha256,active,observed_at
+                            ) VALUES (?,?,?,?,?,?,?,?,?)
+                            """,
+                            [tuple(item) for item in locations],
+                        )
+                        provider_uids = hot.execute(
+                            f"SELECT account,folder,uid_validity,uid,stable_id,flags,"  # noqa: S608
+                            f"raw_body_sha256,active,observed_at FROM provider_uid_observations "
+                            f"WHERE stable_id IN ({marks})",
+                            batch,
+                        ).fetchall()
+                        year_conn.executemany(
+                            """
+                            INSERT OR IGNORE INTO provider_uid_observations(
+                              account,folder,uid_validity,uid,stable_id,flags,
+                              raw_body_sha256,active,observed_at
+                            ) VALUES (?,?,?,?,?,?,?,?,?)
+                            """,
+                            [tuple(item) for item in provider_uids],
+                        )
+                        attachment_ids = [str(item["id"]) for item in attachments]
+                        if attachment_ids:
+                            attachment_marks = ",".join("?" for _ in attachment_ids)
+                            blob_query = f"SELECT attachment_id,message_id,nonce,ciphertext,content_sha256,content_size,stored_at FROM attachment_blobs WHERE attachment_id IN ({attachment_marks})"  # noqa: S608 - placeholders are generated internally
+                            blobs = hot.execute(blob_query, attachment_ids).fetchall()
+                            year_conn.executemany(
+                                """
+                                INSERT OR IGNORE INTO attachment_blobs(
+                                  attachment_id,message_id,nonce,ciphertext,content_sha256,
+                                  content_size,stored_at
+                                ) VALUES (?,?,?,?,?,?,?)
+                                """,
+                                [tuple(item) for item in blobs],
+                            )
+                    after_count = int(
+                        year_conn.execute("SELECT count(*) FROM messages").fetchone()[0]
+                    )
+                    copied += after_count - before_count
+                    year_conn.commit()
+            hot.execute(
+                "INSERT INTO shadow_rollover_ledger VALUES (?,?,?,?,?)",
+                (scheduled_slot, cutoff.isoformat(), copied, digest, _utc_now()),
+            )
+            hot.commit()
+            return {"copied": copied, "source_hash": digest, "replayed": False}

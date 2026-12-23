@@ -4,6 +4,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import json
+import math
 import pathlib
 import time
 import uuid
@@ -28,6 +29,11 @@ def connect(database_url: str, *, bounded: bool = True, **kwargs) -> psycopg.Con
     """
     if bounded:
         kwargs.setdefault("options", BOUNDED_SESSION_OPTIONS)
+    if "keepalives" not in database_url.casefold():
+        kwargs.setdefault("keepalives", 1)
+        kwargs.setdefault("keepalives_idle", 30)
+        kwargs.setdefault("keepalives_interval", 10)
+        kwargs.setdefault("keepalives_count", 3)
     return psycopg.connect(database_url, connect_timeout=CONNECT_TIMEOUT_SECONDS, **kwargs)
 
 
@@ -70,7 +76,7 @@ def writer_action_lease(
     owner_epoch: int,
 ):
     """Hold a Postgres session lease for one approved provider action."""
-    conn = connect(database_url, row_factory=dict_row)
+    conn = connect(database_url, row_factory=dict_row, autocommit=True)
     key = advisory_key("approved-mail-action", action_slot)
     locked = False
     try:
@@ -97,10 +103,13 @@ def writer_action_lease(
             nonce=str(uuid.uuid4()),
         )
     finally:
-        if locked:
-            with contextlib.suppress(psycopg.Error):
-                conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
-        conn.close()
+        try:
+            if locked:
+                with contextlib.suppress(psycopg.Error):
+                    conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def transition_runtime_control(
@@ -207,6 +216,22 @@ def reconcile_runtime_control(
     return {**desired, "changed": True, "previous": observed}
 
 
+def _normalize_audit_json(value: object) -> object:
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("audit metadata cannot contain non-finite floats")
+        return 0.0 if value == 0.0 else value
+    if isinstance(value, dict):
+        return {str(k): _normalize_audit_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_audit_json(item) for item in value]
+    return value
+
+
 def _audit_event_hash(
     *,
     event_id: str,
@@ -225,13 +250,14 @@ def _audit_event_hash(
             "actor": actor,
             "client_id": client_id,
             "outcome": outcome,
-            "metadata": metadata,
+            "metadata": _normalize_audit_json(metadata),
             "previous_hash": previous_hash,
             "created_at": created_at.isoformat(timespec="microseconds"),
         },
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
+        allow_nan=False,
     )
     return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -247,7 +273,8 @@ def append_audit_event(
 ) -> str:
     """Append one redacted event to a serialized tamper-evident hash chain."""
     event_id = uuid.uuid4()
-    safe_metadata = redact(metadata)
+    safe_metadata = _normalize_audit_json(redact(metadata))
+    assert isinstance(safe_metadata, dict)
     with connect(database_url) as conn:
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (advisory_key("audit", "chain-v1"),))
         row = conn.execute(
@@ -281,7 +308,7 @@ def append_audit_event(
                 actor,
                 client_id,
                 outcome,
-                json.dumps(safe_metadata, ensure_ascii=False, sort_keys=True),
+                json.dumps(safe_metadata, ensure_ascii=False, sort_keys=True, allow_nan=False),
                 previous_hash,
                 event_hash,
                 created_at,
@@ -393,45 +420,55 @@ class JobLease:
     def __enter__(self) -> JobLease:
         self.conn = connect(self.database_url, row_factory=dict_row)
         key = advisory_key(self.job_id, self.scheduled_slot)
-        locked = self.conn.execute("SELECT pg_try_advisory_lock(%s)", (key,)).fetchone()[
-            "pg_try_advisory_lock"
-        ]
-        if not locked:
-            self.conn.close()
-            self.conn = None
-            raise DuplicateJobRun("job lease is already held")
-        row = self.conn.execute(
-            "SELECT active_writer,writer_epoch,side_effects_enabled FROM runtime_control WHERE singleton=TRUE"
-        ).fetchone()
-        if not row or int(row["writer_epoch"]) != self.owner_epoch:
-            self._close()
-            raise DuplicateJobRun("job owner epoch does not match runtime control")
+        locked = False
         try:
-            inserted = self.conn.execute(
-                """
-                INSERT INTO job_runs(run_id,job_id,scheduled_slot,host,owner_epoch,idempotency_key,outcome)
-                VALUES (%s,%s,%s,%s,%s,%s,'RUNNING')
-                ON CONFLICT DO NOTHING RETURNING run_id
-                """,
-                (
-                    self.run_id,
-                    self.job_id,
-                    self.scheduled_slot,
-                    self.host,
-                    self.owner_epoch,
-                    self.idempotency_key,
-                ),
+            locked = bool(
+                self.conn.execute("SELECT pg_try_advisory_lock(%s)", (key,)).fetchone()[
+                    "pg_try_advisory_lock"
+                ]
+            )
+            if not locked:
+                self.conn.close()
+                self.conn = None
+                raise DuplicateJobRun("job lease is already held")
+            row = self.conn.execute(
+                "SELECT active_writer,writer_epoch,side_effects_enabled FROM runtime_control WHERE singleton=TRUE"
             ).fetchone()
-            self.conn.commit()
-        except psycopg.errors.UniqueViolation as exc:
-            self.conn.rollback()
-            self._close()
-            raise DuplicateJobRun("scheduled slot already has an authoritative run") from exc
-        if inserted is None:
-            self._close()
-            raise DuplicateJobRun("scheduled slot already has an authoritative run")
-        self.started = time.monotonic()
-        return self
+            if not row or int(row["writer_epoch"]) != self.owner_epoch:
+                raise DuplicateJobRun("job owner epoch does not match runtime control")
+            try:
+                inserted = self.conn.execute(
+                    """
+                    INSERT INTO job_runs(run_id,job_id,scheduled_slot,host,owner_epoch,idempotency_key,outcome)
+                    VALUES (%s,%s,%s,%s,%s,%s,'RUNNING')
+                    ON CONFLICT DO NOTHING RETURNING run_id
+                    """,
+                    (
+                        self.run_id,
+                        self.job_id,
+                        self.scheduled_slot,
+                        self.host,
+                        self.owner_epoch,
+                        self.idempotency_key,
+                    ),
+                ).fetchone()
+                self.conn.commit()
+            except psycopg.errors.UniqueViolation as exc:
+                self.conn.rollback()
+                raise DuplicateJobRun("scheduled slot already has an authoritative run") from exc
+            if inserted is None:
+                raise DuplicateJobRun("scheduled slot already has an authoritative run")
+            self.started = time.monotonic()
+            return self
+        except BaseException:
+            if self.conn is not None:
+                if locked:
+                    self._close()
+                else:
+                    with contextlib.suppress(Exception):
+                        self.conn.close()
+                    self.conn = None
+            raise
 
     def finish(self, outcome: str) -> None:
         if not self.conn:
@@ -444,21 +481,34 @@ class JobLease:
         self.conn.commit()
 
     def __exit__(self, exc_type, exc, traceback) -> None:
-        if self.conn:
-            outcome = "FAILED" if exc else "SUCCESS"
-            current = self.conn.execute(
-                "SELECT outcome FROM job_runs WHERE run_id=%s", (self.run_id,)
-            ).fetchone()
-            if current and current["outcome"] == "RUNNING":
-                self.finish(outcome)
-        self._close()
+        try:
+            if self.conn:
+                outcome = "FAILED" if exc else "SUCCESS"
+                if exc is not None:
+                    with contextlib.suppress(Exception):
+                        current = self.conn.execute(
+                            "SELECT outcome FROM job_runs WHERE run_id=%s", (self.run_id,)
+                        ).fetchone()
+                        if current and current["outcome"] == "RUNNING":
+                            self.finish(outcome)
+                else:
+                    current = self.conn.execute(
+                        "SELECT outcome FROM job_runs WHERE run_id=%s", (self.run_id,)
+                    ).fetchone()
+                    if current and current["outcome"] == "RUNNING":
+                        self.finish(outcome)
+        finally:
+            self._close()
 
     def _close(self) -> None:
         if self.conn:
-            with contextlib.suppress(psycopg.Error):
-                self.conn.execute(
-                    "SELECT pg_advisory_unlock(%s)",
-                    (advisory_key(self.job_id, self.scheduled_slot),),
-                )
-            self.conn.close()
-            self.conn = None
+            try:
+                with contextlib.suppress(psycopg.Error):
+                    self.conn.execute(
+                        "SELECT pg_advisory_unlock(%s)",
+                        (advisory_key(self.job_id, self.scheduled_slot),),
+                    )
+            finally:
+                with contextlib.suppress(Exception):
+                    self.conn.close()
+                self.conn = None

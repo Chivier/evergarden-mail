@@ -4,6 +4,7 @@ import argparse
 import getpass
 import json
 import logging
+import os
 import pathlib
 import sys
 import tempfile
@@ -113,10 +114,18 @@ def main() -> int:
         if args.stdin:
             # Secrets arrive on stdin so they never appear in argv or the
             # container's environment.
-            supplied = json.loads(sys.stdin.read())
-            username = str(supplied["username"]).strip()
-            password = str(supplied["password"])
-            secret = str(supplied["totp"])
+            try:
+                supplied = json.loads(sys.stdin.read())
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("stdin enrollment payload must be valid JSON") from exc
+            if not isinstance(supplied, dict) or not all(
+                isinstance(supplied.get(field), str) and supplied[field]
+                for field in ("username", "password", "totp")
+            ):
+                raise RuntimeError("stdin enrollment payload must contain username, password, totp")
+            username = supplied["username"].strip()
+            password = supplied["password"]
+            secret = supplied["totp"]
         else:
             username = input("Microsoft sign-in address: ").strip()
             password = getpass.getpass("Password (hidden): ")
@@ -149,7 +158,14 @@ def main() -> int:
         # A persistent unexpected error leaves the heartbeat stale, so the
         # container turns unhealthy instead of the loop dying.
         if not any(item["action"] == "error" for item in reports):
-            heartbeat.touch(mode=0o600)
+            if heartbeat.is_symlink():
+                raise RuntimeError("MFA auto-login heartbeat path must not be a symlink")
+            fd = os.open(heartbeat, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.utime(fd, None)
+            finally:
+                os.close(fd)
         # Disabled and backing-off accounts were logged when they got there.
         quiet = {"healthy", "not-enrolled", "disabled", "backing-off"}
         acted = [item for item in reports if item["action"] not in quiet]

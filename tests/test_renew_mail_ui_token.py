@@ -3,10 +3,13 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from deploy.scripts.renew_mail_ui_token import main as renew_cli
 from deploy.scripts.renew_mail_ui_token import renew
 
 
@@ -58,3 +61,33 @@ def test_renewal_rejects_mismatched_identity_and_unsafe_registry(tmp_path: Path)
     (tmp_path / "compatibility_tokens.json").chmod(0o644)
     with pytest.raises(ValueError, match="0600"):
         renew(tmp_path, tmp_path / "backup")
+
+
+def test_scheduled_renewal_retries_reload_and_skips_healthy_grant(tmp_path, monkeypatch):
+    _registry(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "renew",
+            "--run-root",
+            str(tmp_path),
+            "--backup-dir",
+            str(tmp_path / "backup"),
+            "--restart-mcp",
+        ],
+    )
+    calls = []
+
+    def restart(command, *, check):
+        assert check
+        calls.append(command)
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(subprocess, "run", restart)
+    with pytest.raises(subprocess.CalledProcessError):
+        renew_cli()
+    renew_cli()
+    renew_cli()
+    assert calls == [["docker", "compose", "restart", "mcp"]] * 2

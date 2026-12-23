@@ -5,9 +5,11 @@ const state = {
   approvalUrl: "",
   accountAdminEnabled: false,
   accounts: [],
+  accountsLoaded: false,
   account: null,
   view: "today",
   messages: [],
+  nextPage: null,
   current: null,
   currentAttachments: [],
   preferences: null,
@@ -22,12 +24,17 @@ const state = {
   mcpToken: "",
   subject: "",
   listRendered: false,
+  bodyMode: "text",
 };
 
 // Keep redacted list metadata briefly in this page only; never persist private mail in the browser.
 const MESSAGE_PRELOAD_TTL_MS = 30_000;
 const MESSAGE_PRELOAD_MAX_ENTRIES = 12;
 const messagePreloads = new Map();
+const readerPreloads = new Map();
+const dateFormatters = new Map();
+let readerPrefetchTimer, readerPrefetchPending;
+let readerLoadSequence = 0;
 let messageLoadSequence = 0;
 let countLoadSequence = 0;
 
@@ -100,12 +107,13 @@ function showSyncFailures(failures) {
   notice.hidden = false;
 }
 
-function request(url, { method = "GET", body = null, timeoutMs = 25000 } = {}) {
+function request(url, { method = "GET", body = null, timeoutMs = 25000, loginRedirect = true } = {}) {
   return jsonRequest(url, {
     method,
     body: body ?? undefined,
     csrf: method === "GET" ? "" : state.csrf,
     timeoutMs,
+    loginRedirect,
   });
 }
 
@@ -137,19 +145,33 @@ function sameCalendarDay(left, right) {
 }
 
 // List rows always carry a date; only today's mail may shorten it to a time.
+const dateOptions = {
+  detailed: { dateStyle: "medium", timeStyle: "short" },
+  time: { hour: "2-digit", minute: "2-digit" },
+  short: { month: "2-digit", day: "2-digit" },
+  year: { year: "numeric", month: "2-digit", day: "2-digit" },
+};
+
+function formatDatePart(date, part) {
+  const locale = EG.locale();
+  const key = `${locale}:${part}`;
+  if (!dateFormatters.has(key)) {
+    dateFormatters.set(key, new Intl.DateTimeFormat(locale, dateOptions[part]));
+  }
+  return dateFormatters.get(key).format(date);
+}
+
 function formatDate(value, detailed = false, now = new Date()) {
+  if (!value) return t("mail.date.unknown");
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return t("mail.date.unknown");
-  const locale = EG.locale();
-  if (detailed) {
-    return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(parsed);
-  }
-  const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }).format(parsed);
+  if (detailed) return formatDatePart(parsed, "detailed");
+  const time = formatDatePart(parsed, "time");
   if (sameCalendarDay(parsed, now)) return t("mail.date.today", { time });
   const options = parsed.getFullYear() === now.getFullYear()
-    ? { month: "2-digit", day: "2-digit" }
-    : { year: "numeric", month: "2-digit", day: "2-digit" };
-  return `${new Intl.DateTimeFormat(locale, options).format(parsed)} ${time}`;
+    ? "short"
+    : "year";
+  return `${formatDatePart(parsed, options)} ${time}`;
 }
 
 function splitAddresses(value) {
@@ -176,6 +198,12 @@ async function loadSession() {
   };
   state.subject = session.subject;
   renderIdentity();
+  return session;
+}
+
+let sessionRequest;
+function workbenchSession() {
+  return sessionRequest ??= loadSession();
 }
 
 async function logout() {
@@ -223,16 +251,22 @@ function renderAccounts() {
 
 async function loadAccounts() {
   state.accounts = await mcp("list_accounts");
+  state.accountsLoaded = true;
   renderAccounts();
+  if (state.current) renderReaderActions(state.current);
 }
 
 function viewTarget(view = state.view, account = state.account) {
   const argumentsValue = { account, limit: 100 };
   if (view === "today") argumentsValue.since = localDayStart();
-  if (view === "unread") {
-    argumentsValue.unread_only = true;
+  if (view === "unread" || view === "backlog") {
     argumentsValue.inbox_only = true;
     argumentsValue.actionable_only = true;
+  }
+  if (view === "unread") argumentsValue.unread_only = true;
+  if (view === "backlog") {
+    argumentsValue.before = localDayStart();
+    argumentsValue.paginated = true;
   }
   return {
     view,
@@ -277,7 +311,9 @@ function preloadMessages(target, { refresh = false } = {}) {
   const entry = { promise: null, messages: null, expiresAt: 0 };
   const pending = mcp("list_recent", target.argumentsValue)
     .then((messages) => {
-      if (!Array.isArray(messages)) throw new Error(t("mail.list.invalidResponse"));
+      if (!Array.isArray(target.argumentsValue.paginated ? messages?.items : messages)) {
+        throw new Error(t("mail.list.invalidResponse"));
+      }
       if (messagePreloads.get(target.key) === entry) {
         entry.promise = null;
         entry.messages = messages;
@@ -309,6 +345,7 @@ function preloadSilently(view, account = null) {
 
 function clearMessagePreloads() {
   messagePreloads.clear();
+  readerPreloads.clear();
 }
 
 async function loadCounts() {
@@ -316,6 +353,9 @@ async function loadCounts() {
   const loadCount = async (elementId, argumentsValue) => {
     const value = await mcp("count_mail", argumentsValue);
     if (sequence !== countLoadSequence) return;
+    if (elementId === "todayCount") {
+      byId("backlogCount").textContent = String(value.inbox_backlog?.actionable_count ?? "—");
+    }
     byId(elementId).textContent = String(elementId === "unreadCount" ? (value.actionable_count ?? value.count) : value.count);
     byId(elementId).title = t("mail.count.title", {
       indexed: value.indexed_count ?? value.count,
@@ -334,6 +374,7 @@ async function loadCounts() {
 function setHeading(searching = false) {
   const labels = {
     today: [t("mail.heading.today.eyebrow"), t("mail.heading.today.title")],
+    backlog: [t("mail.heading.backlog.eyebrow"), t("mail.heading.backlog.title")],
     unread: [t("mail.heading.unread.eyebrow"), t("mail.heading.unread.title")],
     all: state.account
       ? [state.account, t("mail.heading.account.title", { account: state.account })]
@@ -349,40 +390,42 @@ function setHeading(searching = false) {
 function renderMessages() {
   const list = byId("messageList");
   list.setAttribute("aria-busy", "false");
-  list.replaceChildren();
   state.listRendered = true;
   const count = state.messages.length;
-  byId("resultCount").textContent = count === 100 ? t("mail.list.countCapped", { n: count }) : t("mail.list.count", { n: count });
+  const capped = count === 100 && (state.view !== "backlog" || byId("searchInput").value.trim());
+  byId("resultCount").textContent = t(capped ? "mail.list.countCapped" : "mail.list.count", { n: count });
   if (!count) {
-    list.append(node("div", { className: "empty-state" }, [
+    list.replaceChildren(node("div", { className: "empty-state" }, [
       node("div", { className: "empty-flower", "aria-hidden": "true", text: "✦" }),
       node("h2", { text: t("mail.list.emptyTitle") }),
       node("p", { text: t("mail.list.emptyBody") }),
     ]));
     return;
   }
+  const rows = document.createDocumentFragment();
+  const now = new Date();
   for (const message of state.messages) {
-    const unread = !message.flags.includes("\\Seen");
+    const unread = !message.flags.some(flag => flag.toLowerCase() === "\\seen");
     const sender = message.sender_name || message.sender_email || t("mail.unknownSender");
     const active = Boolean(state.current && state.current.id === message.id);
-    const button = node("button", {
-      type: "button",
+    const button = node("a", {
+      href: messagePath(message.id),
+      dataset: { messageId: message.id },
       className: `message-card${unread ? " unread" : ""}${active ? " active" : ""}`,
       "aria-current": active ? "true" : null,
-      onClick: () => openMessage(message.id),
     }, [
       node("span", { className: "unread-dot", "aria-hidden": "true" }),
       node("div", { className: "message-card-main" }, [
-        node("div", { className: "message-card-top" }, [node("strong", { text: sender }), node("time", { text: formatDate(message.date_received) })]),
+        node("div", { className: "message-card-top" }, [node("strong", { text: sender }), node("time", { text: formatDate(message.date_received, false, now) })]),
         node("div", { className: "subject", text: message.subject || t("mail.noSubject") }),
         node("p", { className: "snippet", text: `${message.account} · ${message.folder}` }),
       ]),
       message.has_attachments ? node("span", { className: "badge", text: t("mail.list.attachment") }) : node("span"),
     ]);
-    list.append(button);
+    rows.append(button);
     if (message.actionable === false) {
       const code = message.reason_code || message.location_status;
-      list.append(node("a", {
+      rows.append(node("a", {
         href: message.feedback_url,
         className: "row-warning",
         title: EG.reasonText(code),
@@ -390,10 +433,34 @@ function renderMessages() {
       }));
     }
   }
+  if (state.nextPage) {
+    rows.append(node("button", { type: "button", className: "secondary full", text: t("mail.list.older"), onClick: loadOlderMessages }));
+  }
+  list.replaceChildren(rows);
+}
+
+async function loadOlderMessages(event) {
+  const args = state.nextPage;
+  if (!args) return;
+  const sequence = messageLoadSequence;
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const page = await mcp("list_recent", args);
+    if (sequence !== messageLoadSequence || args !== state.nextPage) return;
+    if (!Array.isArray(page?.items)) throw new Error(t("mail.list.invalidResponse"));
+    const seen = new Set(state.messages.map(message => message.id));
+    state.messages = state.messages.concat(page.items.filter(message => !seen.has(message.id)));
+    state.nextPage = page.next_cursor ? { ...args, cursor: page.next_cursor } : null;
+    renderMessages();
+  } catch (error) {
+    if (sequence === messageLoadSequence) showNotice(error.message, true);
+  } finally { button.disabled = false; }
 }
 
 async function loadMessages({ refresh = false } = {}) {
   const sequence = ++messageLoadSequence;
+  state.nextPage = null;
   const query = byId("searchInput").value.trim();
   const target = query ? null : viewTarget();
   setHeading(Boolean(query));
@@ -407,7 +474,12 @@ async function loadMessages({ refresh = false } = {}) {
       ? await mcp("search_mail", { query, account: state.account, limit: 100 })
       : cached || await preloadMessages(target, { refresh });
     if (sequence !== messageLoadSequence) return;
-    state.messages = messages;
+    if (target?.argumentsValue.paginated) {
+      state.messages = messages.items;
+      state.nextPage = messages.next_cursor ? { ...target.argumentsValue, cursor: messages.next_cursor } : null;
+    } else {
+      state.messages = messages;
+    }
     renderMessages();
   } catch (error) {
     if (sequence !== messageLoadSequence) return;
@@ -438,22 +510,113 @@ function renderAttachments() {
   }
 }
 
-async function openMessage(messageId) {
+function messagePath(id) {
+  return `/?message_id=${encodeURIComponent(id)}`;
+}
+
+function readerMessageId() {
+  return new URLSearchParams(window.location.search).get("message_id");
+}
+
+function selectMessageRow(id) {
+  const list = byId("messageList");
+  const old = list.querySelector(".message-card.active");
+  if (old?.dataset.messageId === id) return;
+  old?.classList.remove("active");
+  old?.removeAttribute("aria-current");
+  const row = id ? [...list.querySelectorAll(".message-card")].find((item) => item.dataset.messageId === id) : null;
+  row?.classList.add("active");
+  row?.setAttribute("aria-current", "true");
+}
+
+function preloadReader(messageId) {
+  const cached = readerPreloads.get(messageId);
+  if (cached && (cached.expiresAt === 0 || cached.expiresAt > Date.now())) {
+    return cached.promise;
+  }
+  const entry = { expiresAt: 0 };
+  entry.promise = request(`/api/messages/${messageId}`, { loginRedirect: false })
+    .then((message) => {
+      entry.expiresAt = Date.now() + MESSAGE_PRELOAD_TTL_MS;
+      return message;
+    })
+    .catch((error) => {
+      if (readerPreloads.get(messageId) === entry) readerPreloads.delete(messageId);
+      throw error;
+    });
+  readerPreloads.delete(messageId);
+  readerPreloads.set(messageId, entry);
+  if (readerPreloads.size > 6) readerPreloads.delete(readerPreloads.keys().next().value);
+  return entry.promise;
+}
+
+function scheduleReaderPreload(id) {
+  window.clearTimeout(readerPrefetchTimer);
+  if (readerPrefetchPending || id === state.current?.id || navigator.connection?.saveData) return;
+  readerPrefetchTimer = window.setTimeout(async () => {
+    readerPrefetchPending = true;
+    try { await preloadReader(id); }
+    catch (_error) { /* Selecting the row retries a failed preload. */ }
+    finally { readerPrefetchPending = false; }
+  }, 125);
+}
+
+function showReaderStatus(key) {
+  byId("readerStatus").hidden = false;
+  EG.setText(byId("readerStatus"), key);
+}
+
+async function loadReaderAttachments(messageId, sequence) {
   try {
-    const [message, attachments] = await Promise.all([
-      mcp("get_message", { message_id: messageId }),
-      mcp("list_attachments", { message_id: messageId }),
-    ]);
-    state.current = message;
+    const attachments = await request(`/api/messages/${messageId}/attachments`);
+    if (sequence !== readerLoadSequence) return;
     state.currentAttachments = attachments;
-    byId("reader").classList.remove("empty");
-    byId("readerEmpty").hidden = true;
+    renderAttachments();
+  } catch (_error) {
+    if (sequence === readerLoadSequence) showReaderStatus("mail.reader.attachmentsFailed");
+  }
+}
+
+async function openMessage(messageId, { updateUrl = true } = {}) {
+  const sequence = ++readerLoadSequence;
+  if (updateUrl && readerMessageId() !== messageId) {
+    window.history.pushState(null, "", messagePath(messageId));
+  }
+  byId("readerEmpty").hidden = true;
+  byId("readerContent").hidden = true;
+  byId("messageHtml").removeAttribute("src");
+  byId("reader").classList.remove("empty");
+  byId("reader").scrollTop = 0;
+  state.current = null;
+  state.currentAttachments = [];
+  showReader();
+  showReaderStatus("mail.reader.loading");
+  if (!/^[a-f0-9]{24}$/.test(messageId)) {
+    selectMessageRow("");
+    showReaderStatus("mail.reader.notFound");
+    return;
+  }
+  selectMessageRow(messageId);
+  try {
+    const message = await preloadReader(messageId);
+    if (sequence !== readerLoadSequence) return;
+    state.current = message;
+    state.bodyMode = message.has_html ? "html" : "text";
+    byId("readerStatus").hidden = true;
     byId("readerContent").hidden = false;
     renderReader();
     renderAttachments();
-    renderMessages();
-    showReader();
-  } catch (error) { showNotice(error.message, true); }
+    selectMessageRow(messageId);
+    if (message.has_attachments) void loadReaderAttachments(messageId, sequence);
+  } catch (error) {
+    if (sequence !== readerLoadSequence) return;
+    if (error.status === 401) {
+      window.location.assign(`/login?next=${encodeURIComponent(messagePath(messageId))}`);
+      return;
+    }
+    selectMessageRow("");
+    showReaderStatus(error.status === 404 ? "mail.reader.notFound" : "mail.reader.failed");
+  }
 }
 
 async function downloadAttachment(attachment) {
@@ -1252,8 +1415,23 @@ function showReader() {
 }
 
 function showList() {
+  const old = byId("messageList").querySelector(".message-card.active");
+  if (readerMessageId() !== null) window.history.pushState(null, "", "/");
+  closeReader();
+  old?.focus();
+}
+
+function closeReader() {
+  readerLoadSequence += 1;
+  state.current = null;
+  state.currentAttachments = [];
+  byId("reader").classList.add("empty");
+  byId("readerEmpty").hidden = false;
+  byId("readerStatus").hidden = true;
+  byId("readerContent").hidden = true;
+  byId("messageHtml").removeAttribute("src");
   byId("shell").classList.remove("reading");
-  byId("messageList").querySelector(".message-card.active")?.focus();
+  selectMessageRow("");
 }
 
 // ---- Rendering that depends on the active language ----
@@ -1272,15 +1450,38 @@ function renderReader() {
   byId("messageAccount").textContent = `${message.account} · ${message.folder}`;
   byId("messageDate").textContent = formatDate(message.date_received, true);
   byId("messageSubject").textContent = message.subject || t("mail.noSubject");
+  byId("messageFeedback").href = message.feedback_url;
   byId("messageSender").textContent = message.sender_name
     ? `${message.sender_name} <${message.sender_email}>`
     : message.sender_email;
   byId("messageRecipients").textContent = t("mail.reader.recipients", { to: message.recipients_to || "—" })
     + (message.recipients_cc ? t("mail.reader.cc", { cc: message.recipients_cc }) : "");
   byId("messageBody").textContent = message.body_text || t("mail.reader.noPlainText");
+  renderBodyMode(message);
+  renderReaderActions(message);
+}
+
+function renderBodyMode(message) {
+  const showHtml = state.bodyMode === "html" && message.has_html;
+  const html = byId("messageHtml");
+  if (showHtml) {
+    const source = `/api/messages/${message.id}/html`;
+    if (html.getAttribute("src") !== source) html.setAttribute("src", source);
+  }
+  byId("bodyFormats").hidden = !message.has_html;
+  byId("htmlBodyButton").setAttribute("aria-pressed", String(showHtml));
+  byId("plainBodyButton").setAttribute("aria-pressed", String(!showHtml));
+  byId("messageBody").hidden = showHtml;
+  byId("bodyFontButton").hidden = showHtml;
+  byId("plainTruncated").hidden = showHtml || !message.body_truncated;
+  byId("htmlPrivacy").hidden = !showHtml;
+  html.hidden = !showHtml;
+}
+
+function renderReaderActions(message) {
   const receiveOnly = state.accounts.some(account => account.alias === message.account && account.receive_only);
   for (const id of ["replyButton", "replyAllButton", "forwardButton", "archiveButton", "moveButton", "markButton", "trashButton"]) {
-    byId(id).disabled = receiveOnly;
+    byId(id).disabled = !state.accountsLoaded || !state.csrf || receiveOnly;
     byId(id).title = receiveOnly ? t("mail.reader.receiveOnly") : "";
   }
 }
@@ -1374,6 +1575,51 @@ function bindEvents() {
     if (event.key === "Escape" && byId("shell").classList.contains("nav-open")) closeNav();
   });
   byId("readerBack").addEventListener("click", showList);
+  window.addEventListener("popstate", () => {
+    const id = readerMessageId();
+    if (id === null) closeReader();
+    else void openMessage(id, { updateUrl: false });
+  });
+  const list = byId("messageList");
+  list.addEventListener("click", (event) => {
+    const row = event.target.closest("[data-message-id]");
+    if (!row || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    window.clearTimeout(readerPrefetchTimer);
+    void openMessage(row.dataset.messageId);
+  });
+  list.addEventListener("pointerover", (event) => {
+    const row = event.target.closest("[data-message-id]");
+    if (row && event.pointerType !== "touch" && !row.contains(event.relatedTarget)) {
+      scheduleReaderPreload(row.dataset.messageId);
+    }
+  });
+  list.addEventListener("pointerout", (event) => {
+    const row = event.target.closest("[data-message-id]");
+    if (row && !row.contains(event.relatedTarget)) window.clearTimeout(readerPrefetchTimer);
+  });
+  list.addEventListener("focusin", (event) => {
+    const row = event.target.closest("[data-message-id]");
+    if (row) scheduleReaderPreload(row.dataset.messageId);
+  });
+  list.addEventListener("focusout", () => window.clearTimeout(readerPrefetchTimer));
+  byId("copyMessageLink").addEventListener("click", async () => {
+    if (!state.current) return;
+    // Keep feedback beside the control on narrow screens, where the list is hidden.
+    try {
+      await navigator.clipboard.writeText(new URL(messagePath(state.current.id), window.location.origin).href);
+      showReaderStatus("mail.reader.linkCopied");
+    } catch (_error) {
+      showReaderStatus("mail.reader.copyFailed");
+    }
+  });
+  for (const [id, mode] of [["htmlBodyButton", "html"], ["plainBodyButton", "text"]]) {
+    byId(id).addEventListener("click", () => {
+      if (!state.current) return;
+      state.bodyMode = mode;
+      renderBodyMode(state.current);
+    });
+  }
   byId("bodyFontButton").addEventListener("click", () => {
     const mono = byId("messageBody").classList.toggle("monospace");
     byId("bodyFontButton").setAttribute("aria-pressed", String(mono));
@@ -1449,8 +1695,10 @@ function scheduleSecondaryData() {
 
 async function start() {
   bindEvents();
+  const id = readerMessageId();
+  if (id !== null) void openMessage(id, { updateUrl: false });
   try {
-    await loadSession();
+    await workbenchSession();
     const initialMessages = loadMessages();
     const accounts = loadAccounts();
     await Promise.all([initialMessages, accounts]);

@@ -210,7 +210,7 @@ class SessionRevocations:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._store = PrivateJsonStore(path, label="admin session revocations")
-        self._signature: tuple[int, int, int] | None = None
+        self._signature: tuple[int, ...] | None = None
         self._not_before: dict[str, int] = {}
         self._lock = threading.Lock()
 
@@ -240,7 +240,14 @@ class SessionRevocations:
     def not_before(self, subject: str) -> int | None:
         try:
             info = os.stat(self.path, follow_symlinks=False)
-            signature = (info.st_ino, info.st_mtime_ns, info.st_size)
+            signature = (
+                info.st_dev,
+                info.st_ino,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+                info.st_size,
+                info.st_mode,
+            )
         except FileNotFoundError:
             signature = None
         except OSError as exc:
@@ -260,7 +267,13 @@ class SessionRevocations:
                 # carry that logout's time + 1 (see issue), so cover them too.
                 previous = subjects.get(subject)
                 subjects[subject] = at if previous is None else max(at, previous + 1)
-                self._store.write_json({"version": 1, "not_before": subjects})
+                cutoff = at - MAX_SESSION_TTL_SECONDS
+                pruned = {
+                    name: stamp
+                    for name, stamp in subjects.items()
+                    if name == subject or stamp >= cutoff
+                }
+                self._store.write_json({"version": 1, "not_before": pruned})
         except (PrivateJsonError, OSError) as exc:
             raise AdminAuthError("admin session revocation could not be recorded") from exc
 

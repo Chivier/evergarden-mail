@@ -1,7 +1,7 @@
 "use strict";
 const el = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
-const state = { csrf: "", diagnostic: null, cursor: null, next: null, previous: [], issuesCursor: null };
+const state = { csrf: "", diagnostic: null, cursor: null, next: null, previous: [], issuesCursor: null, detailSeq: 0 };
 const api = (tool, args = {}) => jsonRequest(`/api/mcp/${encodeURIComponent(tool)}`, {
   method: "POST", body: { arguments: args }, csrf: state.csrf });
 const processingLabel = (status) => (EG.has(`feedback.processing.${status}`) ? t(`feedback.processing.${status}`) : status);
@@ -9,7 +9,9 @@ function report(error) { el("notice").textContent = error.message; }
 function anchor(text, path) { const a = document.createElement("a"); a.textContent = text; a.href = path; return a; }
 
 async function diagnose(mid) {
+  const seq = ++state.detailSeq;
   const value = await api("diagnose_message", { stable_message_id: mid });
+  if (seq !== state.detailSeq) return;
   state.diagnostic = value;
   el("detail").hidden = false;
   el("diagnostic").textContent = JSON.stringify(value, null, 2);
@@ -55,7 +57,9 @@ async function load() {
 }
 
 async function showIssue(id) {
+  const seq = ++state.detailSeq;
   const value = await api("get_mail_feedback", { issue_id: id });
+  if (seq !== state.detailSeq) return;
   el("action").value = value.intended_action;
   el("decision").value = value.user_decision;
   el("detail").hidden = false;

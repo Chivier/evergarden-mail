@@ -25,12 +25,13 @@ test("workbench catches all notification pages and announces only subsequent arr
       return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => body };
     },
     setInterval: fn => { timer = fn; }, setTimeout: () => {}, clearTimeout: () => {}, AbortController,
-    showNotice: text => notices.push(text), messagePreloads: new Map(), loadMessages: async () => {}, openMessage: async () => {},
+    showNotice: text => notices.push(text), clearMessagePreloads() {}, loadMessages: async () => {}, openMessage: async () => {},
     window: { location: { pathname: "/", search: "", assign() { throw new Error("bridge must not redirect"); } } },
     Date, Map, String, URL, Blob,
   });
   loadI18n(context);
   vm.runInContext(fs.readFileSync("apps/shared_static/http.js", "utf8"), context);
+  vm.runInContext('function workbenchSession() { return jsonRequest("/api/session", { loginRedirect: false }); }', context);
   vm.runInContext(fs.readFileSync("apps/mail_ui/static/bridge.js", "utf8"), context);
   await ready();
   for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve));
@@ -56,12 +57,13 @@ function bridgePage(fetch) {
   const context = vm.createContext({
     document: { getElementById: element, addEventListener: (_name, fn) => { ready = fn; }, createElement: () => element(`new-${Math.random()}`), body: { append() {} } },
     fetch, setInterval: () => {}, setTimeout: () => {}, clearTimeout: () => {}, AbortController,
-    showNotice: (text, error) => notices.push({ text, error }), messagePreloads: new Map(), loadMessages: async () => {}, openMessage: async () => {},
+    showNotice: (text, error) => notices.push({ text, error }), clearMessagePreloads() {}, loadMessages: async () => {}, openMessage: async () => {},
     window: { location: { pathname: "/", search: "", assign(url) { redirects.push(url); } } },
     URL: { createObjectURL: () => "blob:test", revokeObjectURL() {} }, Blob, Date, Map, String,
   });
   loadI18n(context);
   vm.runInContext(fs.readFileSync("apps/shared_static/http.js", "utf8"), context);
+  vm.runInContext('function workbenchSession() { return jsonRequest("/api/session", { loginRedirect: false }); }', context);
   vm.runInContext(fs.readFileSync("apps/mail_ui/static/bridge.js", "utf8"), context);
   return { element, redirects, notices, start: () => ready() };
 }

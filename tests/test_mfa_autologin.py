@@ -395,3 +395,37 @@ def test_inspection_commands_work_with_the_feature_switched_off(
         monkeypatch.setattr("sys.argv", ["mfa-autologin", *argv])
         with pytest.raises(RuntimeError):
             cli.main()
+
+
+def test_browser_origin_host_allowlist_and_corrupt_status_handling(tmp_path: Path) -> None:
+    from evergarden.auth.microsoft_device_browser import PlaywrightDeviceLogin
+
+    login = object.__new__(PlaywrightDeviceLogin)
+    login.allowed_hosts = ("login.microsoftonline.com", "microsoft.com")
+    assert (
+        login._allowed_origin_host("https://login.microsoftonline.com/common/oauth2/deviceauth")
+        == "login.microsoftonline.com"
+    )
+    for bad_url in (
+        "http://login.microsoftonline.com/common/oauth2/deviceauth",
+        "https://login.microsoftonline.com:8443/common/oauth2/deviceauth",
+        "https://user" + "@login.microsoftonline.com/common/oauth2/deviceauth",
+        "https://login.microsoftonline.com.evil.test/common/oauth2/deviceauth",
+    ):
+        with pytest.raises(AutoLoginError):
+            login._allowed_origin_host(bad_url)
+
+    class CorruptStore:
+        def get(self, _rid: str):
+            return ["corrupt-not-a-dict"]
+
+    service = MicrosoftAutoLogin(
+        store=CorruptStore(),  # type: ignore[arg-type]
+        clients={},
+        browser_login=lambda *_: pytest.fail("unused"),
+    )
+    assert service.status("work") == {
+        "account": "work",
+        "enrolled": True,
+        "disabled_reason": "stored auto-login record is malformed",
+    }

@@ -53,6 +53,13 @@ def parse_auto_approve(value: str) -> frozenset[str]:
     return frozenset(items)
 
 
+def parse_uidplus_move_accounts(value: str) -> frozenset[str]:
+    aliases = {item.strip().casefold() for item in value.split(",") if item.strip()}
+    if any(not UIDPLUS_ALIAS_PATTERN.fullmatch(alias) for alias in aliases):
+        raise ValueError("EVERGARDEN_UIDPLUS_MOVE_ACCOUNTS contains a malformed alias")
+    return frozenset(aliases)
+
+
 class Settings(BaseSettings):
     """Runtime settings with fail-closed defaults.
 
@@ -228,6 +235,12 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("uidplus_move_accounts")
+    @classmethod
+    def _validate_uidplus_move_accounts(cls, value: str) -> str:
+        parse_uidplus_move_accounts(value)
+        return value
+
     @model_validator(mode="after")
     def enforce_safety_boundary(self) -> Settings:
         if not HOST_ID_PATTERN.fullmatch(self.host_id) or self.host_id == NO_WRITER:
@@ -385,14 +398,7 @@ class Settings(BaseSettings):
 
     @property
     def uidplus_move_account_set(self) -> frozenset[str]:
-        aliases = {
-            item.strip().casefold()
-            for item in self.uidplus_move_accounts.split(",")
-            if item.strip()
-        }
-        if any(not UIDPLUS_ALIAS_PATTERN.fullmatch(alias) for alias in aliases):
-            raise ValueError("EVERGARDEN_UIDPLUS_MOVE_ACCOUNTS contains a malformed alias")
-        return frozenset(aliases)
+        return parse_uidplus_move_accounts(self.uidplus_move_accounts)
 
 
 @lru_cache(maxsize=1)

@@ -142,7 +142,11 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         "inputSchema": _schema({}),
     },
     "list_folders": {
-        "description": "List observed folder counts without message content.",
+        "description": (
+            "List logical folders from local sync evidence. messages and latest cover actionable "
+            "mail only. indexed_count and latest_indexed include archive history. Check "
+            "actionable_unread_count, location statuses and sync_status before cleanup."
+        ),
         "inputSchema": _schema({"account": ACCOUNT_FILTER}),
     },
     "sync_status": {
@@ -212,7 +216,11 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         ),
     },
     "list_recent": {
-        "description": "List recent archived mail metadata; message bodies are omitted.",
+        "description": (
+            "List archived metadata without bodies. For Inbox cleanup set inbox_only and "
+            "actionable_only to true. Use before at the briefing cutoff for older mail, "
+            "and paginated with next_cursor to read beyond one page."
+        ),
         "inputSchema": _schema(
             {
                 "account": ACCOUNT_FILTER,
@@ -232,12 +240,15 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
     "list_sent_metadata": {
         "description": (
             "Read bounded live Sent header metadata through Evergarden without returning bodies "
-            "or changing provider/archive state."
+            "or changing provider/archive state. Use include_summary for per-account scan limits, "
+            "skipped headers and possible duplicates. Rows and candidate header groups do not "
+            "establish send counts or completeness."
         ),
         "inputSchema": _schema(
             {
                 "account": ACCOUNT_FILTER,
                 "since": {"type": "string", "format": "date-time"},
+                "include_summary": {"type": "boolean", "default": False},
                 "per_account_limit": {
                     "type": "integer",
                     "minimum": 1,
@@ -249,7 +260,11 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         ),
     },
     "count_mail": {
-        "description": "Count indexed, actionable, location-anomalous and unverified mail separately using identical list filters. Use inbox_only and unread_only for unread Inbox counts.",
+        "description": (
+            "Count mail using list_recent filters. count is indexed. For cleanup use inbox_only "
+            "and actionable_only, including read mail. With since, report inbox_backlog separately "
+            "from the window. It covers earlier actionable Inbox mail including undated items."
+        ),
         "inputSchema": _schema(
             {
                 "account": ACCOUNT_FILTER,

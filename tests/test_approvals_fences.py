@@ -303,3 +303,62 @@ def test_smtp_and_move_external_success_local_timeout_never_replay(
     assert recovered["reconciled"] is True
     assert len(executor.external_calls) == 1
     assert executor.reconciliations == executor.external_calls
+
+
+def test_unresolved_execution_blocks_newer_draft_execution_and_reports_blocked_review() -> None:
+    now = dt.datetime(2026, 8, 17, 8, 0, tzinfo=dt.UTC)
+    service = ApprovalService(ApprovalRepository(), now=lambda: now)
+    first_payload = _move_payload("[Gmail]/All Mail")
+    first_draft = service.prepare(
+        kind=IntentKind.ARCHIVE,
+        payload=first_payload,
+        actor=Actor("agent", "codex", "mcp", False),
+    )
+    first_approval = service.approve(
+        draft_id=first_draft.draft_id,
+        payload_hash=first_draft.payload_hash,
+        actor=Actor("eric", "approval-ui", "approval-ui", True),
+    )
+
+    class AlwaysTimeout:
+        def execute(self, _payload: dict, _key: str) -> dict:
+            raise TimeoutError("unknown provider state")
+
+        def reconcile(self, _payload: dict, _key: str) -> dict:
+            return {"status": "unknown"}
+
+    fence = SideEffectFence(FenceConfig("host-a", "host-a", 1, True))
+    with pytest.raises(TimeoutError):
+        service.execute(
+            approval_id=first_approval.approval_id,
+            draft_id=first_draft.draft_id,
+            current_payload=first_payload,
+            fence=fence,
+            lease=_lease(),
+            executor=AlwaysTimeout(),
+        )
+
+    second_payload = _move_payload("Unrelated")
+    second_draft = service.prepare(
+        kind=IntentKind.MOVE,
+        payload=second_payload,
+        actor=Actor("agent", "codex", "mcp", False),
+    )
+    second_approval = service.approve(
+        draft_id=second_draft.draft_id,
+        payload_hash=second_draft.payload_hash,
+        actor=Actor("eric", "approval-ui", "approval-ui", True),
+    )
+
+    review = service.review(second_draft.draft_id)
+    assert review["status"] == "blocked"
+    assert review["reason_code"] == "PROVIDER_OUTCOME_UNKNOWN"
+    with pytest.raises(ApprovalError, match="unresolved"):
+        service.execute(
+            approval_id=second_approval.approval_id,
+            draft_id=second_draft.draft_id,
+            current_payload=second_payload,
+            fence=fence,
+            lease=_lease(),
+            executor=AlwaysTimeout(),
+        )

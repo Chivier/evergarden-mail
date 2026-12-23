@@ -224,9 +224,24 @@ def test_worker_mail_jobs_and_manual_maintenance(
     synced = worker.run_job("archive-sync", slot)
     assert synced["read_only"] is True
     assert synced["identity_conflicts_open"] == 1
+    assert synced["healthy"] is True
+    assert synced["identity_variants_preserved"] == 0
     assert synced["accounts"][0]["folders"]["INBOX"]["identity_conflicts"] == [
         {"uid": 11, "stable_id": "a" * 24}
     ]
+    original_sync = FakeRuntime.sync_all
+
+    def resolved_sync(self):
+        results = original_sync(self)
+        results[0]["folders"]["INBOX"]["identity_conflicts"] = []
+        results[0]["folders"]["INBOX"]["identity_variants_preserved"] = 1
+        return results
+
+    monkeypatch.setattr(FakeRuntime, "sync_all", resolved_sync)
+    resolved = worker.run_job("archive-sync", slot)
+    assert resolved["healthy"] is True
+    assert resolved["identity_conflicts_open"] == 0
+    assert resolved["identity_variants_preserved"] == 1
     assert worker.run_job("oauth-watchdog", slot)["dry_run"] is True
     assert worker.run_job("oauth-watchdog", slot)["healthy"] is True
     monkeypatch.setattr(
@@ -289,10 +304,10 @@ def test_execute_one_rejects_duplicate_and_writes_private_report(
     code, report = worker.execute_one("oauth-watchdog", "unhealthy-slot")
     assert code == 1
     assert report["outcome"] == "FAILED"
-    assert (
-        json.loads(Path(report["report"]).read_text())["results"][0]["status"]
-        == "authorization_required"
-    )
+    assert Path(report["report"]).name.endswith(".failed.json")
+    persisted = json.loads(Path(report["report"]).read_text())
+    assert persisted["outcome"] == "FAILED"
+    assert persisted["results"][0]["status"] == "authorization_required"
 
     class Duplicate(Lease):
         def __enter__(self):

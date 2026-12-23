@@ -627,6 +627,7 @@ def test_mcp_authentication_discovery_and_initialize(archive_dir: Path) -> None:
     assert "Trash always needs a human" in instructions
     assert "execution_owner 'server'" in instructions
     assert "PROVIDER_NOT_ATTEMPTED" in instructions
+    assert "inbox_backlog" in instructions
     assert (
         client.post(
             "/mcp",
@@ -738,6 +739,16 @@ def test_read_metadata_thread_attachment_and_operations_calls_are_separated(
     )
     assert sent[0]["account"] == "gmail"
     assert sent[0]["limit"] == 25
+    report = _tool_value(
+        _tool_call(
+            client,
+            "metadata",
+            "list_sent_metadata",
+            {"since": sent[0]["date_received"], "include_summary": True},
+        )
+    )
+    assert report["completeness_verified"] is False
+    assert report["items"][0]["folder"] == "Sent"
     for invalid_since in ("2000-01-01T00:00:00Z", "2099-01-01T00:00:00Z"):
         rejected = _tool_call(
             client,
@@ -748,11 +759,19 @@ def test_read_metadata_thread_attachment_and_operations_calls_are_separated(
         assert rejected.json()["result"]["isError"] is True
 
     message = _tool_value(_tool_call(client, "read", "get_message", {"message_id": "b" * 24}))
+    assert message["message_url"] == "/?message_id=" + "b" * 24
     serialized = json.dumps(message)
     assert "this-must-never-leak" not in serialized
     assert message["body_html"] is None
     assert "attachments" not in message
-    assert len(_tool_value(_tool_call(client, "read", "get_thread", {"message_id": "b" * 24}))) == 1
+    thread = _tool_value(_tool_call(client, "read", "get_thread", {"message_id": "b" * 24}))
+    assert [item["message_url"] for item in thread] == [message["message_url"]]
+    for tool, args, scope in (
+        ("search_mail", {"query": "Status"}, "read"),
+        ("list_recent", {}, "metadata"),
+    ):
+        items = _tool_value(_tool_call(client, scope, tool, args))
+        assert items and all(item["message_url"] == "/?message_id=" + item["id"] for item in items)
 
     attachments = _tool_value(
         _tool_call(client, "attachments", "list_attachments", {"message_id": "a" * 24})
@@ -762,6 +781,23 @@ def test_read_metadata_thread_attachment_and_operations_calls_are_separated(
     assert status["active_writer"] == "host-b"
     assert all(event["metadata"]["tool"] for event in events)
     assert not any("query" in event["metadata"] for event in events)
+
+
+def test_briefing_audit_records_only_filter_shape(archive_dir: Path) -> None:
+    client, _, events = _client(archive_dir)
+    filters = {
+        "account": "gmail",
+        "since": "2026-08-16T08:00:00Z",
+        "inbox_only": True,
+        "actionable_only": True,
+    }
+    for tool in ("list_recent", "count_mail"):
+        _tool_call(client, "metadata", tool, filters)
+        entry = events[-1]["metadata"]
+        assert entry["has_since"] and entry["inbox_only"] and entry["actionable_only"]
+        assert not entry["has_before"] and not entry["unread_only"]
+        assert filters["since"] not in json.dumps(entry)
+        assert filters["account"] not in json.dumps(entry)
 
 
 def test_prompt_injection_cannot_change_policy_and_missing_scope_is_audited(

@@ -38,6 +38,8 @@ def _public_markdown() -> list[Path]:
         for path in files
         if "internal" not in path.relative_to(ROOT).parts
         and ".venv" not in path.relative_to(ROOT).parts
+        # This ignored operator note is private, like docs/internal/.
+        and path != ROOT / "plan.md"
     )
 
 

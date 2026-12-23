@@ -169,10 +169,15 @@ class ApprovalDispatcher:
                         # be reconciled before another one may run.
                         result["blocked"] = result.get("blocked", 0) + 1
                         continue
-                group = groups.setdefault(str(draft.payload.get("account") or ""), [])
+                account_key = str(draft.payload.get("account") or "")
+                group = groups.setdefault(account_key, [])
                 if len(group) < limit:
                     group.append((approval_id, draft))
-            if sum(len(group) for group in groups.values()) >= limit * self.parallel:
+            if (
+                len(groups) >= self.parallel
+                and sum(len(group) for group in list(groups.values())[: self.parallel])
+                >= limit * self.parallel
+            ):
                 break
         return groups, unresolved or set()
 
@@ -254,37 +259,51 @@ class ApprovalDispatcher:
         )
         drafts = repository.get_drafts_batch([draft_id for _, draft_id in rows]) if rows else {}
         groups: dict[str, list[tuple[str, Draft]]] = {}
+        result: dict[str, int] = {}
         for approval_id, draft_id in rows:
             draft = drafts.get(draft_id)
-            if isinstance(draft, Draft):
-                account = str(draft.payload.get("account") or "")
-                groups.setdefault(account, []).append((approval_id, draft))
-        result: dict[str, int] = {}
+            if not isinstance(draft, Draft):
+                result["deferred"] = result.get("deferred", 0) + 1
+                continue
+            account = str(draft.payload.get("account") or "")
+            groups.setdefault(account, []).append((approval_id, draft))
         started = time.monotonic()
-        for items in groups.values():
-            try:
-                with self.session():
-                    for approval_id, draft in items:
-                        if (
-                            self.stopping.is_set()
-                            or time.monotonic() - started >= RECONCILE_BUDGET_SECONDS
-                        ):
-                            break
-                        state = self._run_item(approval_id, draft)
-                        key = {"confirmed": "reconciled", "failed": "reconciled_failed"}.get(
-                            state, "reconcile_inconclusive"
-                        )
+
+        def reconcile_group(items: list[tuple[str, Draft]]) -> None:
+            with self.session():
+                for approval_id, draft in items:
+                    if (
+                        self.stopping.is_set()
+                        or time.monotonic() - started >= RECONCILE_BUDGET_SECONDS
+                    ):
+                        break
+                    state = self._run_item(approval_id, draft)
+                    key = {"confirmed": "reconciled", "failed": "reconciled_failed"}.get(
+                        state, "reconcile_inconclusive"
+                    )
+                    with self._lock:
                         result[key] = result.get(key, 0) + 1
-                        # A mailbox read can take seconds; keep the liveness check fresh.
-                        self.heartbeat(dict(result), None, part="reconcile")
-            except Exception as exc:
-                # One mailbox failing must not stop reconciliation of the others.
-                self.last_item_error_class = type(exc).__name__
-                result["worker_failed"] = result.get("worker_failed", 0) + 1
-                LOGGER.error(
-                    "approval_dispatch reconcile_worker_failed error_class=%s",
-                    type(exc).__name__,
-                )
+                        snapshot = dict(result)
+                    # A mailbox read can take seconds; keep the liveness check fresh.
+                    self.heartbeat(snapshot, None, part="reconcile")
+
+        if groups:
+            workers = min(self.parallel, len(groups))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="reconcile") as pool:
+                for future in [pool.submit(reconcile_group, items) for items in groups.values()]:
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        # One mailbox failing must not stop reconciliation of the others.
+                        self.last_item_error_class = type(exc).__name__
+                        with self._lock:
+                            result["worker_failed"] = result.get("worker_failed", 0) + 1
+                        LOGGER.error(
+                            "approval_dispatch reconcile_worker_failed error_class=%s",
+                            type(exc).__name__,
+                        )
+        elif self._parts["reconcile"]:
+            self.heartbeat({}, None, part="reconcile")
         if result:
             LOGGER.info("approval_dispatch reconcile=%s", result)
         return result

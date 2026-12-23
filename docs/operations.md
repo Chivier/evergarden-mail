@@ -127,10 +127,52 @@ docker compose run --rm worker python -m apps.worker.main run weekly-rollover
 docker compose run --rm worker python -m apps.worker.main run cold-export
 ```
 
-A job that fails writes `.local/data/reports/<job>/<slot>.failed.json` with the
-error class and the failed mailboxes, without mail content. One failed
-`archive-sync` is not a problem: sync continues from its watermark, so the next
-run catches up. Look into repeated failures of the same mailbox.
+A job that fails writes `.local/data/reports/<job>/<slot>.failed.json`, without
+mail content. Exceptions include the error class and failed mailboxes; unhealthy
+OAuth or archive reports include their health details. Open provider identity
+conflicts are isolated without failing `archive-sync`; the job logs a warning
+and reports `identity_conflicts_open` while keeping normal sync healthy.
+
+Read-only folder operations reconnect once on a timeout, network error or IMAP
+abort, always using a fresh session. Incomplete message-count or UID/flag
+snapshots are re-read up to three times and never committed partially. Invalid
+TLS certificates and permanent protocol errors are not retried. Reports include
+`connection_retries` and `snapshot_retries` per folder. A failed sync retains its
+watermark, so a later successful run catches up. Repeated failures still require
+investigation; retries cannot repair an upstream outage.
+
+### Preserve conflicting provider copies
+
+A matching Message-ID does not prove two messages have the same body. Never
+clear a quarantine by overwriting the archived body or accepting approximate
+text similarity. Back up `mail-hot.db` first, then preview the affected copies:
+
+```bash
+docker compose run --rm worker python -m deploy.scripts.preserve_mail_variants
+# After reviewing the preview:
+docker compose run --rm worker python -m deploy.scripts.preserve_mail_variants --apply
+docker compose run --rm worker python -m apps.worker.main run archive-sync
+```
+
+Use the same environment and Compose overlays as the live deployment. The tool
+re-reads each copy with read-only SELECT and BODY.PEEK, verifies UIDVALIDITY, UID,
+stable identity and the local mailbox version, and stores the **complete raw
+MIME copy** (including attachments) as an authenticated encrypted envelope in
+`provider_message_variants` in the private hot archive. The archive encryption
+key is required; preservation fails closed without it. It resolves the quarantine only in the same transaction that
+preserves the copy. Original message rows and attachments are unchanged.
+
+These are separately retained variants, **not equivalent copies**: they do not
+become writable locators for the original message and are not indexed as normal
+messages in the mail UI. The normal archive backup includes them; retain the
+credential-store key separately so they remain recoverable. To recover an
+`.eml`, use `MailRuntime(get_settings()).archive_writer.export_identity_variant`
+with the full key `(account, folder, uid_validity, uid, provider_raw_body_sha256)`
+and write the returned bytes to a mode-0600 file. This authenticates the content
+and its provenance before returning plaintext; do not copy the encrypted BLOB
+directly to an `.eml`. Keep exports private. Reports count active copies under
+`identity_variants_preserved`; a freshly fetched, unpreserved hash still raises a conflict.
+Provider removal or an epoch change does not delete the preserved evidence.
 
 ## Optional background services
 
@@ -221,6 +263,13 @@ expiry. Before it expires:
 ./deploy/setup --renew-mail-ui-grant
 docker compose restart mcp
 ```
+
+On a Compose host with Python 3 installed,
+enable daily renewal with `deploy/scripts/install_production_timer.sh` and
+`systemctl --user enable --now evergarden-mail-ui-grant.timer`. This timer runs
+independently of the job dispatcher. During the last seven days of the internal
+grant it saves a private registry backup, extends that grant by setting its expiry
+to 45 days from the check, and restarts MCP to load it.
 
 ## Return failed actions for approval
 

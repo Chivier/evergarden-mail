@@ -142,6 +142,9 @@ def write_new(path: Path, content: str, *, mode: int = 0o600, private_parent: bo
 
 def replace_private(path: Path, content: str) -> None:
     """Atomically replace an existing private file, keeping it 0600."""
+    private_directory(path.parent)
+    if path.is_symlink() or (path.exists() and not stat.S_ISREG(path.lstat().st_mode)):
+        raise SetupError(f"{path} must be a regular file, not a symlink")
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -150,8 +153,14 @@ def replace_private(path: Path, content: str) -> None:
             os.fsync(handle.fileno())
         os.chmod(temporary, 0o600)
         os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     except BaseException:
-        os.unlink(temporary)
+        if os.path.exists(temporary):
+            os.unlink(temporary)
         raise
 
 
@@ -170,9 +179,31 @@ def existing_regular(path: Path) -> bool:
 
 
 def read_private(path: Path) -> str:
-    if path.stat().st_mode & 0o007:
-        raise SetupError(f"{path} must not be readable by other users")
-    return path.read_text(encoding="utf-8").strip()
+    if path.is_symlink():
+        raise SetupError(f"{path} must not be a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if path.is_symlink():
+            raise SetupError(f"{path} must not be a symlink") from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SetupError(f"{path} must be a regular file")
+        if info.st_uid != os.getuid():
+            raise SetupError(
+                f"{path} is owned by uid {info.st_uid}, not by you (uid {os.getuid()})"
+            )
+        if info.st_mode & 0o007:
+            raise SetupError(f"{path} must not be readable by other users")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            return handle.read().strip()
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 # --- values -------------------------------------------------------------------

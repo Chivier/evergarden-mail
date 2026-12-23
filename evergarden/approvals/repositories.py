@@ -11,6 +11,7 @@ import json
 import os
 import threading
 import uuid
+from typing import TYPE_CHECKING
 
 import psycopg
 from cryptography.exceptions import InvalidTag
@@ -35,6 +36,9 @@ from evergarden.approvals.models import (
     ExecutionState,
     IntentKind,
 )
+
+if TYPE_CHECKING:
+    from evergarden.automations.fence import LeaseToken
 
 
 class ApprovalRepository:
@@ -250,12 +254,13 @@ class ApprovalRepository:
 
     def unresolved_message_ids(self) -> set[str]:
         with self._lock:
-            return {
-                str(self.drafts[e.draft_id].payload["stable_message_id"])
-                for e in self.executions.values()
-                if e.state in {ExecutionState.UNKNOWN, ExecutionState.ATTEMPTING}
-                and self.drafts[e.draft_id].payload.get("stable_message_id")
-            }
+            result: set[str] = set()
+            for execution in self.executions.values():
+                if execution.state in {ExecutionState.UNKNOWN, ExecutionState.ATTEMPTING}:
+                    draft = self.drafts.get(execution.draft_id)
+                    if draft is not None and draft.payload.get("stable_message_id"):
+                        result.add(str(draft.payload["stable_message_id"]))
+            return result
 
     def revoke_approvals(self, items: list[tuple[str, str]], *, now: dt.datetime) -> list[dict]:
         """Revoke waiting human approvals; a claimed execution can no longer be revoked."""
@@ -354,7 +359,9 @@ class ApprovalRepository:
         with self._lock:
             result: dict[str, list[dict]] = {}
             for execution in self.executions.values():
-                draft = self.drafts[execution.draft_id]
+                draft = self.drafts.get(execution.draft_id)
+                if draft is None:
+                    continue
                 mid = draft.payload.get("stable_message_id")
                 if mid:
                     result.setdefault(mid, []).append(
@@ -400,7 +407,9 @@ class ApprovalRepository:
         kind: IntentKind,
         payload_hash: str,
         now: dt.datetime,
+        lease: LeaseToken | None = None,
     ) -> tuple[ActionExecution, bool]:
+        del lease
         with self._lock:
             existing = self.executions.get(approval_id)
             if existing:
@@ -439,6 +448,31 @@ class ApprovalRepository:
             )
             self.executions[approval_id] = execution
             return copy.deepcopy(execution), True
+
+    def begin_replay_execution(
+        self,
+        approval_id: str,
+        *,
+        now: dt.datetime,
+        lease: LeaseToken | None = None,
+    ) -> ActionExecution:
+        del lease
+        with self._lock:
+            execution = self.executions.get(approval_id)
+            if execution is None or execution.state not in {
+                ExecutionState.UNKNOWN,
+                ExecutionState.ATTEMPTING,
+            }:
+                raise ApprovalError("action execution cannot be replayed")
+            replayed = dataclasses.replace(
+                execution,
+                state=ExecutionState.ATTEMPTING,
+                attempt=execution.attempt + 1,
+                error_class=None,
+                updated_at=now,
+            )
+            self.executions[approval_id] = replayed
+            return copy.deepcopy(replayed)
 
     def transition_execution(
         self,
@@ -761,11 +795,16 @@ class PostgresApprovalRepository:
                 WHERE l.state IN ('UNKNOWN','ATTEMPTING')
                 """
             ).fetchall()
-        return {
-            str(payload["stable_message_id"])
-            for row in rows
-            if (payload := self._decrypt(row)).get("stable_message_id")
-        }
+        result: set[str] = set()
+        for row in rows:
+            try:
+                payload = self._decrypt(row)
+            except ApprovalError:
+                continue
+            mid = payload.get("stable_message_id")
+            if mid:
+                result.add(str(mid))
+        return result
 
     def location_execution_summaries(self) -> dict[str, list[dict]]:
         """Decrypt identities internally; return only locator/action metadata."""
@@ -779,7 +818,10 @@ class PostgresApprovalRepository:
             ).fetchall()
         result: dict[str, list[dict]] = {}
         for row in rows:
-            payload = self._decrypt(row)
+            try:
+                payload = self._decrypt(row)
+            except ApprovalError:
+                continue
             mid = payload.get("stable_message_id")
             if mid:
                 result.setdefault(mid, []).append(
@@ -831,7 +873,7 @@ class PostgresApprovalRepository:
                      l.state AS execution_state,l.error_class,l.attempt,
                      l.updated_at AS execution_updated_at,
                      a.approved_at AS sort_at,a.approval_id::text AS sort_key,
-                     ({self._OPEN_SQL})::int AS open_row
+                     ({self._OPEN_SQL} OR (a.revoked_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>%(now)s) AND l.state IN ('ATTEMPTING','UNKNOWN')))::int AS open_row
               FROM approvals a JOIN approval_drafts d USING(draft_id)
               LEFT JOIN mail_action_ledger l USING(approval_id)
               WHERE NOT %(pending_only)s
@@ -1120,6 +1162,24 @@ class PostgresApprovalRepository:
     ) -> None:
         ApprovalRepository._validate_execution_identity(execution, draft_id, kind, payload_hash)
 
+    @staticmethod
+    def _verify_writer_lease(conn: psycopg.Connection, lease: LeaseToken | None) -> None:
+        if lease is None:
+            return
+        runtime = conn.execute(
+            "SELECT active_writer,writer_epoch,side_effects_enabled "
+            "FROM runtime_control WHERE singleton=TRUE FOR SHARE"
+        ).fetchone()
+        if (
+            not runtime
+            or str(runtime["active_writer"]) != lease.owner_host
+            or int(runtime["writer_epoch"]) != lease.writer_epoch
+            or not bool(runtime["side_effects_enabled"])
+        ):
+            raise database.WriterLeaseUnavailable(
+                "database writer control does not authorize mail actions"
+            )
+
     def claim_execution(
         self,
         *,
@@ -1128,6 +1188,7 @@ class PostgresApprovalRepository:
         kind: IntentKind,
         payload_hash: str,
         now: dt.datetime,
+        lease: LeaseToken | None = None,
     ) -> tuple[ActionExecution, bool]:
         columns = (
             "action_id,approval_id,draft_id,kind,payload_hash,idempotency_key,state,"
@@ -1143,6 +1204,7 @@ class PostgresApprovalRepository:
                 execution = self._execution_from_row(existing)
                 self._validate_execution_identity(execution, draft_id, kind, payload_hash)
                 if execution.state is ExecutionState.RETRYABLE:
+                    self._verify_writer_lease(conn, lease)
                     # Lock the approval row before reopening the ledger row, so a
                     # concurrent revoke (which locks the same row first) either
                     # already committed — the fresh read below sees revoked_at —
@@ -1168,6 +1230,7 @@ class PostgresApprovalRepository:
                         self._validate_execution_identity(execution, draft_id, kind, payload_hash)
                         return execution, True
                 return execution, False
+            self._verify_writer_lease(conn, lease)
             approval = conn.execute(
                 """
                 UPDATE approvals SET consumed_at=%s
@@ -1214,6 +1277,32 @@ class PostgresApprovalRepository:
                 ),
             ).fetchone()
         return self._execution_from_row(row), True
+
+    def begin_replay_execution(
+        self,
+        approval_id: str,
+        *,
+        now: dt.datetime,
+        lease: LeaseToken | None = None,
+    ) -> ActionExecution:
+        columns = (
+            "action_id,approval_id,draft_id,kind,payload_hash,idempotency_key,state,"
+            "attempt,provider_object_id,provider_result,error_class,created_at,updated_at,attempted_at"
+        )
+        with database.connect(self.database_url, row_factory=dict_row) as conn:
+            self._verify_writer_lease(conn, lease)
+            row = conn.execute(
+                f"""
+                UPDATE mail_action_ledger
+                SET state='ATTEMPTING',attempt=attempt+1,error_class=NULL,updated_at=%s
+                WHERE approval_id=%s AND state IN ('UNKNOWN','ATTEMPTING')
+                RETURNING {columns}
+                """,  # noqa: S608 - fixed RETURNING columns
+                (now, approval_id),
+            ).fetchone()
+        if not row:
+            raise ApprovalError("action execution cannot be replayed")
+        return self._execution_from_row(row)
 
     def transition_execution(
         self,

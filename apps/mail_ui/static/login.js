@@ -9,8 +9,16 @@ function safeNext() {
   const raw = new URLSearchParams(window.location.search).get("next") || "/";
   let url;
   try { url = new URL(raw, window.location.origin); } catch (_error) { return "/"; }
-  if (url.origin !== window.location.origin) return "/";
+  if (url.origin !== window.location.origin || url.pathname.startsWith("//") || url.pathname === "/login") return "/";
   return url.pathname + url.search + url.hash;
+}
+
+// Strict cookies may be withheld on the first navigation from a chat app.
+// Once the login document is loaded, a same-origin request can resume the session.
+if (new URLSearchParams(window.location.search).has("next")) {
+  jsonRequest("/api/session", { loginRedirect: false })
+    .then((session) => { if (session.subject) window.location.replace(safeNext()); })
+    .catch(() => { /* Keep the sign-in form available. */ });
 }
 
 form.addEventListener("submit", async (event) => {

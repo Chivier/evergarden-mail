@@ -48,7 +48,11 @@ test("safeNext keeps same-origin paths and rejects every foreign or scheme targe
 test("login posts credentials without a login redirect and maps rejections", async () => {
   const requests = [];
   let answer = json({detail: "invalid administrator credentials"}, 401);
-  const page = loginPage("/review?x=1", async (url, options) => { requests.push({url, options}); return answer; });
+  const page = loginPage("/review?x=1", async (url, options) => {
+    if (url === "/api/session") return json({}, 401);
+    requests.push({url, options});
+    return answer;
+  });
   page.byId("username").value = "admin";
   page.byId("password").value = "secret";
   await page.submit();
@@ -69,4 +73,16 @@ test("login posts credentials without a login redirect and maps rejections", asy
   answer = json({subject: "admin"});
   await page.submit();
   assert.deepEqual(page.replaced, ["/review?x=1"]);
+});
+
+test("an existing same-origin session resumes the linked message without posting credentials", async () => {
+  const target = "/?message_id=" + "a".repeat(24);
+  const requests = [];
+  const page = loginPage(target, async (url, options) => {
+    requests.push([url, options.method, options.credentials]);
+    return json({subject: "admin"});
+  });
+  await new Promise(setImmediate);
+  assert.deepEqual(requests, [["/api/session", "GET", "same-origin"]]);
+  assert.deepEqual(page.replaced, [target]);
 });

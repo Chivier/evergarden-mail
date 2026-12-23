@@ -28,6 +28,7 @@
         <button id="composeButton" class="primary full" type="button" data-i18n="mail.compose">Compose</button>
         <nav aria-label="Views" data-i18n-aria-label="mail.nav.views">
           <button class="nav-item active" type="button" data-view="today" aria-current="page"><span data-i18n="mail.nav.today">Today</span><b id="todayCount">—</b></button>
+          <button class="nav-item" type="button" data-view="backlog"><span data-i18n="mail.nav.backlog">Earlier Inbox</span><b id="backlogCount">—</b></button>
           <button class="nav-item" type="button" data-view="unread"><span data-i18n="mail.nav.unread">Unread</span><b id="unreadCount">—</b></button>
           <button class="nav-item" type="button" data-view="all"><span data-i18n="mail.nav.all">All mail</span></button>
           <a class="nav-item" href="/feedback" data-i18n="mail.nav.feedback">Mail issues and feedback</a>
@@ -53,7 +54,7 @@
           <form id="searchForm" role="search">
             <label class="search-box">
               <span class="search-icon" aria-hidden="true"></span>
-              <input id="searchInput" type="search" maxlength="500" placeholder="Search subject, sender or body" aria-label="Search mail" autocomplete="off" data-i18n-placeholder="mail.search.placeholder" data-i18n-aria-label="mail.search.label">
+              <input id="searchInput" type="search" maxlength="500" placeholder="Search subject, sender or body" aria-label="Search mail" autocomplete="off" data-i18n-placeholder="mail.search.placeholder" data-i18n-placeholder-compact="mail.search.label" data-i18n-aria-label="mail.search.label">
             </label>
           </form>
           <button id="syncButton" class="secondary" type="button" data-i18n="mail.sync">Sync mail</button>
@@ -71,15 +72,16 @@
         </section>
 
         <section id="reader" class="reader empty" aria-label="Message" data-i18n-aria-label="mail.reader.label">
+          <button id="readerBack" class="text-button reader-back" type="button" data-i18n="mail.reader.back">← Back to list</button>
+          <p id="readerStatus" class="reader-status" role="status" hidden></p>
           <div id="readerEmpty" class="empty-state">
             <img class="empty-logo" src="/assets/logo.svg" alt="" width="56" height="56">
             <h2 data-i18n="mail.reader.emptyTitle">Select a message</h2>
-            <p data-i18n="mail.reader.emptyBody">Bodies are shown as safe plain text. Every change becomes an approval request you can inspect first.</p>
+            <p data-i18n="mail.reader.emptyBody">Open an archived message to read it here.</p>
           </div>
           <article id="readerContent" hidden>
             <div class="reader-header">
-              <button id="readerBack" class="text-button reader-back" type="button" data-i18n="mail.reader.back">← Back to list</button>
-              <div class="reader-kicker"><span id="messageAccount"></span><span class="kicker-end"><span id="messageDate"></span><button id="bodyFontButton" class="text-button" type="button" aria-pressed="false" data-i18n="mail.reader.monospace">Monospace</button></span></div>
+              <div class="reader-kicker"><span id="messageAccount"></span><span id="messageDate"></span></div>
               <h2 id="messageSubject"></h2>
               <div id="messageSender" class="sender"></div>
               <div id="messageRecipients" class="recipients"></div>
@@ -93,6 +95,18 @@
               <button id="markButton" class="secondary" type="button" data-i18n="mail.actions.mark">Mark</button>
               <button id="trashButton" class="danger-ghost" type="button" data-i18n="mail.actions.trash">Move to trash</button>
             </div>
+            <div class="message-format">
+              <div id="bodyFormats" class="format-buttons" role="group" aria-label="Message format" data-i18n-aria-label="mail.reader.format" hidden>
+                <button id="htmlBodyButton" class="secondary" type="button" aria-pressed="false" data-i18n="mail.reader.html">HTML</button>
+                <button id="plainBodyButton" class="secondary" type="button" aria-pressed="false" data-i18n="mail.reader.text">Plain text</button>
+              </div>
+              <button id="bodyFontButton" class="text-button" type="button" aria-pressed="false" data-i18n="mail.reader.monospace">Monospace</button>
+              <button id="copyMessageLink" class="text-button" type="button" data-i18n="mail.reader.copyLink">Copy message link</button>
+              <a id="messageFeedback" class="text-button" data-i18n="feedback.open">View / give feedback</a>
+            </div>
+            <p id="htmlPrivacy" class="body-note muted" data-i18n="mail.reader.remoteImages" hidden>Remote images are blocked.</p>
+            <p id="plainTruncated" class="body-note muted" data-i18n="mail.reader.truncated" hidden>Showing the start of the plain-text body.</p>
+            <iframe id="messageHtml" class="message-html" title="HTML message body" data-i18n-title="mail.reader.htmlTitle" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" hidden></iframe>
             <pre id="messageBody" class="message-body"></pre>
             <section id="attachmentSection" class="attachments" hidden>
               <h3 data-i18n="mail.attachments">Attachments</h3><div id="attachmentList"></div>

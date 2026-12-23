@@ -19,6 +19,7 @@ from evergarden.mail.diagnostics import (
     LocationActionBlocked,
     LocationEvidenceCache,
     LocationSnapshot,
+    message_path,
 )
 from evergarden.mail.feedback import FeedbackStore
 from evergarden.mail.models import AccountConfig, normalize_message_id
@@ -72,7 +73,7 @@ class ToolRuntime:
         trash_actions_enabled: bool = False,
         sync_provider: Callable[[str | None, int], list[dict]] | None = None,
         sent_metadata_provider: (
-            Callable[[str | None, dt.datetime, dt.datetime, int], list[dict]] | None
+            Callable[[str | None, dt.datetime, dt.datetime, int], list[dict] | dict] | None
         ) = None,
         oauth_status_provider: Callable[[], list[dict]] | None = None,
         preferences: MailPreferenceStore | None = None,
@@ -113,7 +114,7 @@ class ToolRuntime:
         )
         self.now = now or (lambda: dt.datetime.now(dt.UTC))
         self.accounts = {account.alias: account for account in accounts}
-        self.feedback_base_url = feedback_base_url
+        self.feedback_base_url = feedback_base_url.rstrip("/")
         self.organization_capabilities_provider = organization_capabilities_provider
         self.uidplus_move_accounts = frozenset(uidplus_move_accounts)
         self.approval_dispatch_kinds = frozenset(approval_dispatch_kinds)
@@ -146,6 +147,14 @@ class ToolRuntime:
             draft = self.approvals.prepare(
                 kind=WRITE_PREPARE_KINDS[name], payload=payload, actor=actor
             )
+            if self.staged_attachments is not None:
+                staged_ids = [
+                    str(item["staged_attachment_id"])
+                    for item in payload.get("attachments", [])
+                    if isinstance(item, dict) and item.get("staged_attachment_id")
+                ]
+                if staged_ids:
+                    self.staged_attachments.bind_for_draft(staged_ids, draft_id=draft.draft_id)
             return self._draft_result(draft)
         if name in APPROVED_EXECUTION_KINDS:
             return self.execute_approved(
@@ -167,25 +176,21 @@ class ToolRuntime:
         if message_id:
             # get_message raises on an unknown id; it never returns empty.
             alias = self.archive.get_message(message_id)["account"]
-            # Key the location check on the intent table, not the tool name:
-            # every organization kind needs a located message, only SEND
-            # (reply/forward quote an archived message) does not.
-            if WRITE_PREPARE_KINDS[name] is not IntentKind.SEND:
-                state = self.location_snapshot().state(message_id)
-                if (
-                    state["location_status"]
-                    in {
-                        "missing",
-                        "uidvalidity_changed",
-                        "auth_failed",
-                        "ambiguous",
-                        "moved_confirmed",
-                    }
-                    or state["reason_code"] == "PROVIDER_OUTCOME_UNKNOWN"
-                ):
-                    raise LocationActionBlocked(state)
+            if not alias or str(alias) not in self.accounts:
+                raise ValueError("unknown or disabled account")
         if alias in self.receive_only_accounts:
             raise ValueError("This mailbox supports receiving and notifications only")
+        # Replies and forwards can quote an archived message without moving it.
+        if message_id and WRITE_PREPARE_KINDS[name] is not IntentKind.SEND:
+            state = self.location_snapshot().state(message_id)
+            # Legacy active UIDs without an epoch still go through the
+            # folder watermark lookup. Never override contrary evidence.
+            legacy_locator = (
+                state["reason_code"] == "PROVIDER_LOCATION_NOT_VERIFIED"
+                and not state["historical_copy_only"]
+            )
+            if not state["actionable"] and not legacy_locator:
+                raise LocationActionBlocked(state)
 
     def _tool_diagnose_message(self, arguments: dict[str, Any], _principal: Principal) -> Any:
         return self.location_snapshot().diagnose(str(arguments["stable_message_id"]))
@@ -250,7 +255,8 @@ class ToolRuntime:
         ]
 
     def _tool_list_folders(self, arguments: dict[str, Any], _principal: Principal) -> Any:
-        return self.archive.list_folders(self._validate_account(arguments.get("account")))
+        account = self._validate_account(arguments.get("account"))
+        return self.location_snapshot().folders(account)
 
     def _tool_sync_status(self, arguments: dict[str, Any], _principal: Principal) -> Any:
         account = self._validate_account(arguments.get("account"))
@@ -348,12 +354,15 @@ class ToolRuntime:
             raise ValueError("Sent metadata window cannot begin in the future")
         if now - since_utc > dt.timedelta(days=31):
             raise ValueError("Sent metadata window cannot exceed 31 days")
-        return self.sent_metadata_provider(
+        report = self.sent_metadata_provider(
             account,
             since_utc,
             now + dt.timedelta(seconds=1),
             int(arguments.get("per_account_limit", 100)),
         )
+        if isinstance(report, list):
+            report = {"items": report, "accounts": [], "completeness_verified": False}
+        return report if arguments.get("include_summary") else report["items"]
 
     def _tool_count_mail(self, arguments: dict[str, Any], _principal: Principal) -> Any:
         account = self._validate_account(arguments.get("account"))
@@ -370,7 +379,7 @@ class ToolRuntime:
 
     def _tool_search_mail(self, arguments: dict[str, Any], _principal: Principal) -> Any:
         account = self._validate_account(arguments.get("account"))
-        return self.archive.search(
+        messages = self.archive.search(
             str(arguments.get("query", "")),
             account=account,
             folder=arguments.get("folder"),
@@ -378,15 +387,23 @@ class ToolRuntime:
             before=arguments.get("before"),
             limit=int(arguments.get("limit", 20)),
         )
+        return self._with_message_urls(messages)
 
     def _tool_get_message(self, arguments: dict[str, Any], _principal: Principal) -> Any:
         mid = str(arguments.get("message_id", ""))
         return {**self.archive.get_message(mid), **self.location_snapshot().state(mid)}
 
     def _tool_get_thread(self, arguments: dict[str, Any], _principal: Principal) -> Any:
-        return self.archive.get_thread(
+        messages = self.archive.get_thread(
             str(arguments.get("message_id", "")), limit=int(arguments.get("limit", 100))
         )
+        return self._with_message_urls(messages)
+
+    def _with_message_urls(self, messages: list[dict]) -> list[dict]:
+        return [
+            {**message, "message_url": self.feedback_base_url + message_path(message["id"])}
+            for message in messages
+        ]
 
     def _tool_mailbox_stats(self, _arguments: dict[str, Any], _principal: Principal) -> Any:
         return self.archive.stats()
@@ -515,29 +532,47 @@ class ToolRuntime:
             raise ValueError("subject contains a header injection")
         return value.strip() if field == "subject" else value
 
+    MAX_OUTBOUND_ATTACHMENT_BYTES = 15 * 1024 * 1024
+
     def _attachment_refs(self, value: object) -> list[dict[str, str]]:
         if value is None:
             return []
         if not isinstance(value, list) or len(value) > 20:
             raise ValueError("attachment references are malformed")
         result = []
+        seen_archive: set[tuple[str, str]] = set()
+        seen_staged: set[str] = set()
+        total_bytes = 0
         for item in value:
             if not isinstance(item, dict):
                 raise ValueError("attachment reference is malformed")
             if set(item) == {"message_id", "attachment_id"}:
                 message_id = str(item["message_id"])
                 attachment_id = str(item["attachment_id"])
+                key = (message_id, attachment_id)
+                if key in seen_archive:
+                    raise ValueError("duplicate attachment reference")
                 available = {
                     attachment["attachment_id"]: attachment
                     for attachment in self.archive.list_attachments(message_id)
                 }
                 if attachment_id not in available or not available[attachment_id]["available"]:
                     raise ValueError("attachment reference is unavailable")
+                seen_archive.add(key)
+                total_bytes += int(available[attachment_id]["size"])
                 result.append({"message_id": message_id, "attachment_id": attachment_id})
             elif set(item) == {"staged_attachment_id"} and self.staged_attachments is not None:
-                result.append(self.staged_attachments.describe(str(item["staged_attachment_id"])))
+                staged_id = str(item["staged_attachment_id"])
+                if staged_id in seen_staged:
+                    raise ValueError("duplicate staged attachment reference")
+                seen_staged.add(staged_id)
+                described = self.staged_attachments.describe(staged_id)
+                total_bytes += int(described["size"])
+                result.append(described)
             else:
                 raise ValueError("attachment reference is malformed")
+            if total_bytes > self.MAX_OUTBOUND_ATTACHMENT_BYTES:
+                raise ValueError("outbound attachments exceed total size limit")
         return result
 
     @staticmethod

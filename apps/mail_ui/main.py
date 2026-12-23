@@ -9,16 +9,20 @@ import stat
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlencode
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, SecretStr
+from starlette.staticfiles import StaticFiles
 
 from apps.mail_ui.bridge import install_bridge_routes
+from apps.mail_ui.message_html import FRAME_CSP, MAX_HTML_BYTES, render_message_html
+from evergarden.archive.reader import ArchiveReader
 from evergarden.audit.redaction import configure_logging, redact_error_detail
 from evergarden.auth.admin_session import (
     AdminAuthError,
@@ -36,6 +40,7 @@ from evergarden.mail.account_admin import (
     AccountConfigConflict,
     AccountConfigManager,
 )
+from evergarden.mail.diagnostics import feedback_path, message_path
 from evergarden.mail.sync_notice import summarize_sync_incomplete
 from evergarden.mail.thunderbird_bridge import MAX_REQUEST_BYTES
 from evergarden.runtime_settings import (
@@ -357,6 +362,8 @@ def create_app(
             )
 
     app = FastAPI(title="Evergarden Mail Workbench", docs_url=None, redoc_url=None)
+    archive = ArchiveReader(settings.archive_dir)
+    static_files = StaticFiles()
     login_slots = asyncio.Semaphore(LOGIN_CONCURRENCY)
     session_cookie = session_cookie_name(settings.admin_secure_cookies)
 
@@ -401,17 +408,20 @@ def create_app(
                 status_code=500,
             )
         response.headers["X-Request-ID"] = request_id
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; base-uri 'none'; connect-src 'self'; img-src 'self' data:; "
-            "object-src 'none'; script-src 'self'; style-src 'self'; form-action 'self'; "
-            "frame-ancestors 'none'"
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            (
+                "default-src 'self'; base-uri 'none'; connect-src 'self'; img-src 'self' data:; "
+                "object-src 'none'; script-src 'self'; style-src 'self'; form-action 'self'; "
+                "frame-ancestors 'none'"
+            ),
         )
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
+        response.headers.setdefault("X-Frame-Options", "DENY")
         return response
 
     def identity(request: Request) -> AdminSession:
@@ -428,6 +438,12 @@ def create_app(
             raise HTTPException(status_code=403, detail="valid CSRF token is required")
 
     install_bridge_routes(app, settings, identity, require_csrf)
+
+    def login_redirect(target: str = "/") -> RedirectResponse:
+        url = (
+            "/login" if target == "/" else "/login?" + urlencode({"next": target}, quote_via=quote)
+        )
+        return RedirectResponse(url=url, status_code=303)
 
     def client_key(request: Request) -> str:
         # The gateway replaces X-Forwarded-For with exactly one address: the
@@ -466,7 +482,10 @@ def create_app(
             if exc.status_code != 401:
                 raise
         else:
-            return RedirectResponse(url="/", status_code=303)
+            target = request.query_params.get("next", "/")
+            if not target.startswith("/") or target.startswith("//") or "\\" in target:
+                target = "/"
+            return RedirectResponse(url=target, status_code=303)
         return FileResponse(ASSET_DIR / "login.html", media_type="text/html")
 
     @app.post("/api/login")
@@ -549,27 +568,94 @@ def create_app(
         )
         return response
 
-    @app.get("/")
-    async def index(request: Request):
+    def workbench(request: Request, target: str):
         try:
             identity(request)
         except HTTPException as exc:
             if exc.status_code == 401:
-                return RedirectResponse(url="/login", status_code=303)
+                return login_redirect(target)
             raise
         if not (ASSET_DIR / "index.html").is_file():
             raise HTTPException(status_code=503, detail="mail UI assets are unavailable")
         return FileResponse(ASSET_DIR / "index.html", media_type="text/html")
 
-    @app.get("/assets/{asset}")
-    async def asset(asset: str, request: Request):
+    @app.get("/")
+    @app.get("/mail")
+    @app.get("/message")
+    @app.get("/messages")
+    async def index(request: Request):
+        message_id = next(
+            (
+                request.query_params[key]
+                for key in ("message_id", "id", "message")
+                if key in request.query_params
+            ),
+            None,
+        )
+        if message_id is not None:
+            target = message_path(message_id)
+            if request.url.path != "/" or request.url.query != target[2:]:
+                return RedirectResponse(url=target, status_code=303)
+            return workbench(request, target)
+        return workbench(request, "/")
+
+    @app.get("/mail/{message_id}")
+    @app.get("/mail/message/{message_id}")
+    @app.get("/message/{message_id}")
+    @app.get("/messages/{message_id}")
+    async def message_link(message_id: str):
+        return RedirectResponse(url=message_path(message_id), status_code=303)
+
+    @app.get("/api/messages/{message_id}")
+    def message_detail(message_id: str, request: Request):
+        identity(request)
+        try:
+            message = archive.get_browser_message(message_id, max_html_bytes=MAX_HTML_BYTES)
+            return {**message, "feedback_url": feedback_path(message_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="message not found") from exc
+
+    @app.get("/api/messages/{message_id}/attachments")
+    def message_attachments(message_id: str, request: Request):
+        identity(request)
+        try:
+            return archive.list_attachments(message_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="message not found") from exc
+
+    @app.get("/api/messages/{message_id}/html")
+    def message_html(message_id: str, request: Request):
+        identity(request)
+        try:
+            html = archive.get_html_body(message_id, max_bytes=MAX_HTML_BYTES)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="message not found") from exc
+        if not html:
+            raise HTTPException(status_code=404, detail="HTML body unavailable")
+        return HTMLResponse(
+            render_message_html(html),
+            headers={"Content-Security-Policy": FRAME_CSP, "X-Frame-Options": "SAMEORIGIN"},
+        )
+
+    @app.api_route("/assets/{asset}", methods=["GET", "HEAD"])
+    def asset(asset: str, request: Request):
         allowed = MAIL_UI_ASSETS
         if asset not in allowed:
             raise HTTPException(status_code=404, detail="asset not found")
-        if asset in {"app.js", "bridge.js", "feedback.js", "settings.js"}:
+        private = asset in {"app.js", "bridge.js", "feedback.js", "settings.js"}
+        if private:
             identity(request)
         path, media_type = allowed[asset]
-        return FileResponse(path, media_type=media_type)
+        try:
+            response = static_files.file_response(path, path.stat(), request.scope)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="asset not found") from exc
+        if response.status_code == 200:
+            response.headers["Content-Type"] = media_type
+        # Keep asset copies in the browser, and revalidate them alongside the
+        # page so a new workbench doesn't load older scripts or translations.
+        response.headers["Cache-Control"] = "private, no-cache"
+        return response
 
     @app.get("/settings")
     async def settings_page(request: Request):
@@ -610,20 +696,17 @@ def create_app(
 
     @app.get("/feedback")
     async def feedback_page(request: Request):
+        # Older MCP clients used this bare feedback link to cite the original mail.
+        if set(request.query_params) == {"message_id"}:
+            return RedirectResponse(
+                message_path(request.query_params["message_id"]), status_code=303
+            )
         try:
             identity(request)
         except HTTPException as exc:
             if exc.status_code == 401:
-                from urllib.parse import quote
-
-                return RedirectResponse(
-                    url="/login?next="
-                    + quote(
-                        str(request.url.path)
-                        + ("?" + request.url.query if request.url.query else ""),
-                        safe="",
-                    ),
-                    status_code=303,
+                return login_redirect(
+                    "/feedback" + ("?" + request.url.query if request.url.query else "")
                 )
             raise
         return FileResponse(ASSET_DIR / "feedback.html", media_type="text/html")

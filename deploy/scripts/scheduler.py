@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -47,7 +49,17 @@ def touch(path: Path | None) -> None:
     if path is None:
         return
     try:
-        path.touch()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError(f"heartbeat path is not a regular file: {path}")
+            os.fchmod(fd, 0o600)
+            os.utime(fd, None)
+        finally:
+            os.close(fd)
     except OSError as exc:  # pragma: no cover - read-only heartbeat path
         logger.warning(
             "scheduler heartbeat could not be written error_class=%s", type(exc).__name__

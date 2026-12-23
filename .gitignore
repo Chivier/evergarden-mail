@@ -46,6 +46,7 @@ maildir/
 docs/internal/
 plan.md
 .claude/
+.hya/
 
 # Local/editor/OS
 .DS_Store

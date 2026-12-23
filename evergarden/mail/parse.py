@@ -19,8 +19,10 @@ import email.policy
 import email.utils
 import html
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from email.message import Message
+from email.utils import getaddresses
 
 
 def decode_header(value: str | None) -> str:
@@ -32,7 +34,7 @@ def decode_header(value: str | None) -> str:
         if isinstance(chunk, bytes):
             try:
                 out.append(chunk.decode(enc or "utf-8", errors="replace"))
-            except (LookupError, UnicodeDecodeError):
+            except (LookupError, UnicodeError):
                 out.append(chunk.decode("utf-8", errors="replace"))
         else:
             out.append(chunk)
@@ -150,12 +152,43 @@ _KEEP_HEADERS = (
 )
 
 
+def _header_value(msg: Message, name: str) -> str | None:
+    try:
+        value = msg.get(name)
+        return str(value) if value is not None else None
+    except (AttributeError, TypeError, ValueError, LookupError):
+        target = name.lower()
+        for key, raw in msg.raw_items():
+            if key.lower() == target:
+                return str(raw)
+        return None
+
+
+def _part_filename(part: Message) -> str | None:
+    try:
+        filename = part.get_filename()
+        return str(filename) if filename is not None else None
+    except (AttributeError, TypeError, ValueError, LookupError):
+        return None
+
+
+def _part_disposition(part: Message) -> str:
+    try:
+        disposition = part.get_content_disposition()
+        if disposition:
+            return disposition.strip().lower()
+    except (AttributeError, TypeError, ValueError, LookupError):
+        pass
+    raw = _header_value(part, "Content-Disposition") or ""
+    return raw.split(";", 1)[0].strip().lower()
+
+
 def _decode_payload(part: Message) -> str:
     payload = part.get_payload(decode=True) or b""
     charset = part.get_content_charset() or "utf-8"
     try:
         return payload.decode(charset, errors="replace")
-    except LookupError:
+    except (LookupError, UnicodeError):
         return payload.decode("utf-8", errors="replace")
 
 
@@ -164,9 +197,9 @@ def parse_message(raw: bytes) -> Parsed:
     parsed = Parsed()
 
     for name in _KEEP_HEADERS:
-        value = msg.get(name)
+        value = _header_value(msg, name)
         if value is not None:
-            parsed.headers[name] = decode_header(str(value))
+            parsed.headers[name] = decode_header(value)
 
     _recover_folded_date(parsed)
 
@@ -174,12 +207,13 @@ def parse_message(raw: bytes) -> Parsed:
         for part in msg.walk():
             if part.is_multipart():
                 continue
-            disposition = (part.get("Content-Disposition") or "").lower()
+            disposition = _part_disposition(part)
             content_type = part.get_content_type()
-            if "attachment" in disposition or (
-                content_type not in ("text/plain", "text/html") and part.get_filename()
+            filename_raw = _part_filename(part)
+            if disposition == "attachment" or (
+                content_type not in ("text/plain", "text/html") and filename_raw
             ):
-                filename = decode_header(part.get_filename() or "(unnamed)")
+                filename = decode_header(filename_raw or "(unnamed)")
                 payload = part.get_payload(decode=True) or b""
                 parsed.attachments.append(
                     Attachment(filename=filename, mimetype=content_type, size=len(payload))
@@ -191,11 +225,21 @@ def parse_message(raw: bytes) -> Parsed:
             elif content_type == "text/html" and not parsed.html:
                 parsed.html = body
     else:
-        body = _decode_payload(msg)
-        if msg.get_content_type() == "text/html":
-            parsed.html = body
+        disposition = _part_disposition(msg)
+        content_type = msg.get_content_type()
+        filename_raw = _part_filename(msg)
+        if disposition == "attachment" or msg.get_content_maintype() != "text":
+            filename = decode_header(filename_raw or "(unnamed)")
+            payload = msg.get_payload(decode=True) or b""
+            parsed.attachments.append(
+                Attachment(filename=filename, mimetype=content_type, size=len(payload))
+            )
         else:
-            parsed.text = body
+            body = _decode_payload(msg)
+            if content_type == "text/html":
+                parsed.html = body
+            else:
+                parsed.text = body
 
     if not parsed.text and parsed.html:
         parsed.text = html_to_text(parsed.html)
@@ -208,12 +252,13 @@ def address_email(value: str | None) -> str:
     """Lower-cased address from a From-style header, or "" when there is none."""
     if not value:
         return ""
-    match = re.search(r"<([^>]+)>", value)
-    if match:
-        return match.group(1).strip().lower()
-    value = value.strip().lower()
-    if "@" in value and " " not in value:
-        return value
+    for _, addr in getaddresses([value]):
+        candidate = addr.strip().lower()
+        if "@" in candidate and not any(ch.isspace() or ch in "<>," for ch in candidate):
+            return candidate
+    cleaned = value.strip().lower()
+    if "@" in cleaned and not any(ch.isspace() or ch in "<>," for ch in cleaned):
+        return cleaned
     return ""
 
 
@@ -221,9 +266,15 @@ def address_name(value: str | None) -> str:
     """Display name from a From-style header, falling back to the local part."""
     if not value:
         return ""
-    match = re.match(r'^\s*"?([^"<]+?)"?\s*<', value)
-    if match:
-        return match.group(1).strip().strip('"')
+    for name, addr in getaddresses([value]):
+        clean_name = (
+            "".join(ch for ch in name if unicodedata.category(ch)[0] != "C").strip().strip('"')
+        )
+        clean_addr = addr.strip()
+        if clean_name:
+            return clean_name
+        if "@" in clean_addr:
+            return clean_addr.split("@", 1)[0]
     if "@" in value:
         return value.split("@", 1)[0]
     return value.strip()

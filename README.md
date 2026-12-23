@@ -88,7 +88,8 @@ Details: [docs/providers.md](docs/providers.md).
   that never covers Trash). Approvals are used once.
 - A single switch, off by default, decides whether this install may write to
   providers at all.
-- Mail is shown as plain text; HTML and remote content are never loaded.
+- Archived mail opens in a plain-text or isolated HTML reader. Remote resources
+  are blocked.
 - Credentials are encrypted at rest; everything runs on your host, published
   only on `127.0.0.1` unless you add a reverse proxy.
 

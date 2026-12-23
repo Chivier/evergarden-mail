@@ -54,7 +54,9 @@ class AccountConfigManager:
         return value, accounts
 
     def _write(self, accounts: tuple[AccountConfig, ...]) -> dict[str, Any]:
-        return self.store.write_json(account_config_payload(accounts))
+        return self.store.write_json(
+            account_config_payload(accounts), max_bytes=MAX_ACCOUNT_CONFIG_BYTES
+        )
 
     @staticmethod
     def _public(value: dict[str, Any], accounts: tuple[AccountConfig, ...]) -> dict[str, Any]:

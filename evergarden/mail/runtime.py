@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 from evergarden.archive.sqlite_archive import ArchiveReader, ArchiveWriter
 from evergarden.audit.redaction import redact_error_detail
@@ -225,7 +226,8 @@ class MailRuntime:
         since: dt.datetime,
         before: dt.datetime,
         per_account_limit: int,
-    ) -> list[dict]:
+        include_summary: bool = False,
+    ) -> list[dict] | dict:
         configured = (
             self.accounts
             if account is None
@@ -233,17 +235,29 @@ class MailRuntime:
         )
         if not configured:
             raise ValueError("unknown or disabled account")
-        rows = [
-            row
-            for item in configured
-            for row in self.actions.list_sent_metadata(
-                item.alias,
-                since=since,
-                before=before,
-                limit=per_account_limit,
-            )
-        ]
-        return sorted(rows, key=lambda item: item["date_received"], reverse=True)
+        read = (
+            self.actions.sent_metadata_report
+            if include_summary
+            else self.actions.list_sent_metadata
+        )
+
+        def scan(item: AccountConfig):
+            return read(item.alias, since=since, before=before, limit=per_account_limit)
+
+        if len(configured) == 1:
+            batches = [scan(configured[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(5, len(configured))) as pool:
+                batches = list(pool.map(scan, configured))
+        rows = [row for batch in batches for row in (batch["items"] if include_summary else batch)]
+        rows.sort(key=lambda item: item["date_received"], reverse=True)
+        if include_summary:
+            return {
+                "items": rows,
+                "accounts": [batch["coverage"] for batch in batches],
+                "completeness_verified": False,
+            }
+        return rows
 
     def refresh_readiness(self) -> list[dict[str, object]]:
         """Inspect encrypted provider credentials without refreshing them."""

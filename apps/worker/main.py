@@ -152,9 +152,20 @@ def run_job(job_id: str, slot: str) -> dict:
         }
     if job_id == "archive-sync":
         results = MailRuntime(settings).sync_all()
+        conflicts_open = sum(
+            len(value["identity_conflicts"])
+            for item in results
+            for value in item["folders"].values()
+        )
+        if conflicts_open > 0:
+            logger.warning(
+                "archive-sync completed with %d open provider identity conflict(s)",
+                conflicts_open,
+            )
         return {
             **base,
             "read_only": True,
+            "healthy": True,
             "accounts": [
                 {
                     "account": item["account"],
@@ -172,14 +183,20 @@ def run_job(job_id: str, slot: str) -> dict:
                             "locations_reactivated": value["locations_reactivated"],
                             "location_flags_updated": value["location_flags_updated"],
                             "identity_conflicts": value["identity_conflicts"],
+                            "identity_variants_preserved": value.get(
+                                "identity_variants_preserved", 0
+                            ),
+                            "connection_retries": value.get("connection_retries", 0),
+                            "snapshot_retries": value.get("snapshot_retries", 0),
                         }
                         for folder, value in item["folders"].items()
                     },
                 }
                 for item in results
             ],
-            "identity_conflicts_open": sum(
-                len(value["identity_conflicts"])
+            "identity_conflicts_open": conflicts_open,
+            "identity_variants_preserved": sum(
+                value.get("identity_variants_preserved", 0)
                 for item in results
                 for value in item["folders"].values()
             ),
@@ -221,11 +238,18 @@ def execute_one(job_id: str, slot: str) -> tuple[int, dict]:
                 )
                 lease.finish("FAILED")
                 return 1, {"report": str(path), **failure}
-            path = _write_report(settings.report_dir, job_id, slot, report)
             outcome = (
                 "FAILED"
                 if report.get("major_difference") or report.get("healthy") is False
                 else "SUCCESS"
+            )
+            persisted_report = {**report, "outcome": outcome} if outcome == "FAILED" else report
+            path = _write_report(
+                settings.report_dir,
+                job_id,
+                slot,
+                persisted_report,
+                suffix=".failed" if outcome == "FAILED" else "",
             )
             lease.finish(outcome)
             return (1 if outcome == "FAILED" else 0), {

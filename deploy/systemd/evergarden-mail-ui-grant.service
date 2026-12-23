@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew the Evergarden web UI's internal MCP grant when due
+
+[Service]
+Type=oneshot
+WorkingDirectory=@EVERGARDEN_ROOT@
+ExecStart=/usr/bin/env python3 -m deploy.scripts.renew_mail_ui_token --restart-mcp
+UMask=0077

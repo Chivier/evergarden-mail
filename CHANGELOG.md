@@ -6,6 +6,36 @@ contain breaking changes.
 
 ## Unreleased
 
+- MCP mail results link to a dedicated message page in the authenticated
+  archive reader, and older feedback links redirect there. The internal mail UI
+  grant is renewed before it expires by a systemd timer.
+- Visual refinements across the workbench, settings, feedback and approval
+  pages.
+- MCP `list_folders` now reports actionable `messages` and `latest`. Archive
+  totals remain available as `indexed_count` and `latest_indexed`. Briefings
+  can read `count_mail.inbox_backlog` alongside a `since` window, and the
+  workbench has a paginated Earlier Inbox view. Stale locations, failed syncs
+  and identity conflicts block cleanup previews.
+- Live Sent metadata flags matching header groups and offers scan coverage
+  with `include_summary`. Microsoft mailboxes using native Microsoft SMTP
+  skip the immediate IMAP APPEND fallback when verification finds no copy.
+- Attachment downloads recover mislabelled files: a PDF or raster-image
+  signature (PDF, PNG, JPEG, GIF, WebP) overrides generic-binary or wrong image
+  labels; generic-binary DOCX/XLSX/PPTX need a matching extension and ZIP
+  header; generic-binary `.ics`, `.txt`, `.csv`, `.md` and `.json` files must
+  be NUL-free UTF-8. Aliases such as `image/x-png`, `image/pjpeg` and
+  `application/ics` map to standard types. Executables, macros, archives, SVG
+  and the 5 MiB limit are unchanged.
+- Verification-code redaction now uses the same recognition rules as restricted
+  lookup, including code-first and multiline messages.
+- Sent-copy verification checks the fetched Message-ID exactly before marking
+  a send as already completed; IMAP search results alone are not proof.
+- Provider OAuth returns through a same-origin landing page and a CSRF-protected
+  exchange, so authorization works with Strict administrator cookies.
+- Mailbox saves enforce the reader's 128 KiB limit before replacing the file;
+  invalid UIDPLUS account lists are rejected before settings are saved.
+- Cached API-key and session-revocation checks revalidate file permissions and
+  file identity when access metadata changes.
 - Dedicated settings page with mailbox editing, add/remove, enable/disable,
   encrypted app-password updates and validated runtime configuration overrides.
   Mailbox/configuration changes require an application restart; secrets and

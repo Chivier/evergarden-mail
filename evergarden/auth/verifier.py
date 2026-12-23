@@ -311,13 +311,20 @@ class CompatibilityTokenVerifier:
             self.entries = self._load(path)
 
     @staticmethod
-    def _signature(path: Path) -> tuple[int, int, int] | None:
+    def _signature(path: Path) -> tuple[int, ...] | None:
         """Identify the current file revision without reading or trusting it."""
         try:
-            info = path.stat()
+            info = path.lstat()
         except (FileNotFoundError, NotADirectoryError):
             return None
-        return (info.st_ino, info.st_mtime_ns, info.st_size)
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+            info.st_size,
+            info.st_mode,
+        )
 
     def _maybe_reload(self) -> None:
         signature = self._signature(self.path)

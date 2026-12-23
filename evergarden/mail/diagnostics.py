@@ -27,6 +27,21 @@ from evergarden.archive.sqlite_archive import (
 # code that actually ran; the literal is only a fallback for source checkouts.
 SERVICE_VERSION = os.environ.get("EVERGARDEN_SERVICE_VERSION") or "source-checkout"
 REQUEST_ID: ContextVar[str | None] = ContextVar("mail_diagnostic_request_id", default=None)
+
+
+def _parse_utc(value: object) -> dt.datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.UTC)
+    return parsed.astimezone(dt.UTC)
+
+
 LOCATION_STATUSES = (
     "valid",
     "moved_confirmed",
@@ -61,9 +76,16 @@ def diagnostic_id(stable_id: str, reason: str | None) -> str:
     return hashlib.sha256(f"{stable_id}:{reason or 'OK'}".encode()).hexdigest()[:24]
 
 
+def message_path(stable_id: str) -> str:
+    return "/?" + urlencode({"message_id": stable_id})
+
+
 def feedback_path(stable_id: str, issue_id: str | None = None) -> str:
     return "/feedback?" + urlencode(
-        {"message_id": stable_id, **({"issue_id": issue_id} if issue_id else {})}
+        {
+            "message_id": stable_id,
+            **({"issue_id": issue_id} if issue_id else {"view": "diagnostics"}),
+        }
     )
 
 
@@ -81,6 +103,7 @@ class LocationEvidence:
         self.location_history_ids: set[str] = set()
         live_accounts: set[str] = set()
         hot_identities: set[str] = set()
+        allowed = getattr(archive, "_allowed_accounts", None)
         for path in archive.paths():
             with closing(open_readonly(path)) as conn:
                 # All evidence in a shard must describe one committed state.
@@ -103,11 +126,13 @@ class LocationEvidence:
                                 row["uid"],
                             ): dict(row)
                             for row in conn.execute("SELECT * FROM provider_identity_verifications")
+                            if allowed is None or row["account"] in allowed
                         }
                     if "shadow_sync_state" in tables:
                         self.sync = {
                             (str(row["account"]), str(row["folder"]).casefold()): dict(row)
                             for row in conn.execute("SELECT * FROM shadow_sync_state")
+                            if allowed is None or str(row["account"]) in allowed
                         }
                         live_accounts = {
                             row["account"] for row in self.sync.values() if row["uid_validity"]
@@ -116,13 +141,19 @@ class LocationEvidence:
                         self.attempts = {
                             (str(row["account"]), str(row["folder"]).casefold()): dict(row)
                             for row in conn.execute("SELECT * FROM sync_attempts")
+                            if allowed is None or str(row["account"]) in allowed
                         }
                 # Deduplicate BEFORE applying filters: a stale shard must not
                 # reintroduce a message whose hot copy has moved or become read.
                 for row in conn.execute(
                     f"SELECT {PUBLIC_MESSAGE_COLUMNS_SQL},uid,raw_body_sha256,updated_at FROM messages"  # noqa: S608
                 ):
-                    self.messages.setdefault(str(row["id"]), dict(row))
+                    if allowed is not None and str(row["account"]) not in allowed:
+                        continue
+                    mid = str(row["id"])
+                    if is_hot:
+                        hot_identities.add(mid)
+                    self.messages.setdefault(mid, dict(row))
                 for table, destination in (
                     ("message_locations", self.locations),
                     ("provider_uid_observations", self.observations),
@@ -131,24 +162,47 @@ class LocationEvidence:
                         continue
                     for row in conn.execute(f"SELECT * FROM {table}"):  # noqa: S608 - fixed table names
                         item = dict(row)
+                        if allowed is not None and str(item["account"]) not in allowed:
+                            continue
                         mid = str(item["stable_id"])
                         self.location_history_ids.add(mid)
                         if not is_hot and (
                             item["account"] in live_accounts or mid in hot_identities
                         ):
                             continue
-                        key = (item["account"], item["folder"], item["uid_validity"], item["uid"])
                         existing = destination.setdefault(mid, [])
-                        if not any(
-                            (x["account"], x["folder"], x["uid_validity"], x["uid"]) == key
-                            for x in existing
-                        ):
+                        if table == "message_locations":
+                            loc_key = (item["account"], str(item["folder"]).casefold())
+                            duplicate = any(
+                                (x["account"], str(x["folder"]).casefold()) == loc_key
+                                for x in existing
+                            )
+                        else:
+                            obs_key = (
+                                item["account"],
+                                str(item["folder"]).casefold(),
+                                item["uid_validity"],
+                                item["uid"],
+                            )
+                            duplicate = any(
+                                (
+                                    x["account"],
+                                    str(x["folder"]).casefold(),
+                                    x["uid_validity"],
+                                    x["uid"],
+                                )
+                                == obs_key
+                                for x in existing
+                            )
+                        if not duplicate:
                             existing.append(item)
                         if is_hot:
                             hot_identities.add(mid)
                 if "location_events" in tables:
                     for row in conn.execute("SELECT * FROM location_events ORDER BY event_id"):
                         item = dict(row)
+                        if allowed is not None and str(item["account"]) not in allowed:
+                            continue
                         key = (item["stable_id"], item["account"], item["folder"].casefold())
                         if is_hot or key not in self.events:
                             self.events[key] = item
@@ -329,9 +383,9 @@ class LocationSnapshot:
             }
             if len(duplicate_uids) > 1:
                 status, reason = "ambiguous", REASONS["ambiguous"]
-            if last_verified and self.now - dt.datetime.fromisoformat(last_verified) > dt.timedelta(
-                hours=24
-            ):
+            last_verified_dt = _parse_utc(last_verified)
+            now_utc = self.now.replace(tzinfo=self.now.tzinfo or dt.UTC).astimezone(dt.UTC)
+            if last_verified_dt and now_utc - last_verified_dt > dt.timedelta(hours=24):
                 status, reason = "unverified", "PROVIDER_VERIFICATION_STALE"
         elif active and status != "uidvalidity_changed":
             status, reason = "unverified", REASONS["unverified"]
@@ -339,13 +393,26 @@ class LocationSnapshot:
         if not active and event and event["reason_code"] == "PROVIDER_MOVE_CONFIRMED":
             status, reason = "moved_confirmed", REASONS["moved_confirmed"]
         # A newer failed attempt invalidates confidence in older successful syncs.
-        if attempt.get("status") == "failed" and attempt["attempted_at"] >= sync.get(
-            "last_synced_at", ""
-        ):
-            status = (
-                "auth_failed" if attempt["reason_code"] == "AUTHENTICATION_FAILED" else "unverified"
+        if attempt.get("status") == "failed":
+            attempt_dt = _parse_utc(attempt.get("attempted_at"))
+            sync_dt = _parse_utc(sync.get("last_synced_at"))
+            failed_newer = (
+                attempt_dt >= sync_dt
+                if (attempt_dt is not None and sync_dt is not None)
+                else (
+                    True
+                    if sync_dt is None and attempt.get("attempted_at")
+                    else str(attempt.get("attempted_at") or "")
+                    >= str(sync.get("last_synced_at") or "")
+                )
             )
-            reason = attempt["reason_code"]
+            if failed_newer:
+                status = (
+                    "auth_failed"
+                    if attempt["reason_code"] == "AUTHENTICATION_FAILED"
+                    else "unverified"
+                )
+                reason = attempt["reason_code"]
         location_reason = reason
         unknown = any(x["state"] in {"UNKNOWN", "ATTEMPTING"} for x in self.executions.get(mid, []))
         if unknown:
@@ -356,7 +423,8 @@ class LocationSnapshot:
             "location_status": status,
             "actionable": status == "valid" and not unknown,
             "provider_present": provider_present,
-            "historical_copy_only": not provider_present,
+            # A live UID with conflicting identity is unresolved, not a vanished copy.
+            "historical_copy_only": not active,
             "reason_code": reason,
             "location_reason_code": location_reason,
             "reason_codes": list(dict.fromkeys(x for x in (location_reason, reason) if x)),
@@ -364,6 +432,7 @@ class LocationSnapshot:
             "last_sync_at": sync.get("last_synced_at"),
             "sync_run_id": attempt.get("sync_run_id"),
             "diagnostic_id": diagnostic_id(mid, reason),
+            "message_url": self.base_url + message_path(mid),
             "feedback_url": self.base_url + feedback_path(mid),
         }
 
@@ -470,9 +539,17 @@ class LocationSnapshot:
             "request_id": self.request_id,
         }
 
+    def _unread(self, row: dict) -> bool:
+        return not any(flag.casefold() == "\\seen" for flag in self.archive._flags(row["flags"]))
+
     def _matching(self, **filters) -> list[tuple[dict, dict]]:
         """Filter and order (row, state) pairs; public redaction is left to the caller."""
         account, folder = filters.get("account"), filters.get("folder")
+        # IMAP reserves INBOX regardless of case. Other mailbox names may
+        # legitimately differ only by case.
+        inbox_only = filters.get("inbox_only")
+        if folder and folder.casefold() == "inbox":
+            folder, inbox_only = None, True
         since = _utc_boundary(filters["since"]) if filters.get("since") else None
         before = _utc_boundary(filters["before"]) if filters.get("before") else None
         status = filters.get("location_status")
@@ -482,12 +559,12 @@ class LocationSnapshot:
         for mid, row in self.messages.items():
             if (account and row["account"] != account) or (folder and row["folder"] != folder):
                 continue
-            if filters.get("inbox_only") and str(row["folder"] or "").casefold() != "inbox":
+            if inbox_only and str(row["folder"] or "").casefold() != "inbox":
                 continue
             date = str(row["date_received"] or "")
             if (since and date < since) or (before and date >= before):
                 continue
-            if filters.get("unread_only") and "\\Seen" in self.archive._flags(row["flags"]):
+            if filters.get("unread_only") and not self._unread(row):
                 continue
             state = self.state(mid)
             if (filters.get("actionable_only") and not state["actionable"]) or (
@@ -506,7 +583,31 @@ class LocationSnapshot:
         return [self._present(row, state) for row, state in self._matching(**filters)]
 
     def counts(self, **filters) -> dict:
-        rows = [state for _row, state in self._matching(**filters)]
+        counts = self._counts(self._matching(**filters))
+        since = filters.get("since")
+        folder = filters.get("folder")
+        if since and (not folder or folder.casefold() == "inbox"):
+            # Keep the requested time window intact. The older Inbox is a
+            # separate, disjoint list using the same evidence and account scope.
+            earlier = self._matching(
+                **{
+                    **filters,
+                    "since": None,
+                    "before": since,
+                    "inbox_only": True,
+                    "actionable_only": True,
+                }
+            )
+            counts["inbox_backlog"] = {
+                "before": _utc_boundary(since),
+                "actionable_count": len(earlier),
+                "actionable_unread_count": sum(self._unread(row) for row, _ in earlier),
+                "undated_count": sum(not row["date_received"] for row, _ in earlier),
+            }
+        return counts
+
+    def _counts(self, matches: list[tuple[dict, dict]]) -> dict:
+        rows = [state for _row, state in matches]
         actionable = sum(x["actionable"] for x in rows)
         unverified = sum(
             x["location_status"] == "unverified" and x["reason_code"] != "PROVIDER_OUTCOME_UNKNOWN"
@@ -521,6 +622,9 @@ class LocationSnapshot:
             "count": len(rows),
             "indexed_count": len(rows),
             "actionable_count": actionable,
+            "actionable_unread_count": sum(
+                state["actionable"] and self._unread(row) for row, state in matches
+            ),
             "provider_present_count": sum(x["provider_present"] for x in rows),
             "historical_copy_only_count": sum(x["historical_copy_only"] for x in rows),
             "unknown_outcome_count": sum(
@@ -534,6 +638,34 @@ class LocationSnapshot:
                 for status in LOCATION_STATUSES
             },
         }
+
+    def folders(self, account: str | None = None) -> list[dict]:
+        """Summarize the same logical folders and evidence used by list_recent."""
+        groups: dict[tuple[str, str], list[tuple[dict, dict]]] = {}
+        for row, state in self._matching(account=account):
+            folder = state["indexed_folder"]
+            if folder.casefold() == "inbox":
+                folder = self.sync.get((row["account"], "inbox"), {}).get("folder", "INBOX")
+            key = (row["account"], folder)
+            groups.setdefault(key, []).append((row, state))
+        result = []
+        for (alias, folder), matches in sorted(groups.items()):
+            counts = self._counts(matches)
+            counts.pop("count")  # The unqualified folder total is for cleanup.
+            result.append(
+                {
+                    "account": alias,
+                    "folder": folder,
+                    "messages": counts["actionable_count"],
+                    "latest": next(
+                        (row["date_received"] for row, state in matches if state["actionable"]),
+                        None,
+                    ),
+                    "latest_indexed": matches[0][0]["date_received"],
+                    **counts,
+                }
+            )
+        return result
 
     def page(self, *, limit: int = 20, cursor: str | None = None, **filters) -> dict:
         fingerprint = hashlib.sha256(json.dumps(filters, sort_keys=True).encode()).hexdigest()

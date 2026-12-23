@@ -23,7 +23,11 @@ from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 from evergarden.audit.redaction import redact_error_detail
-from evergarden.auth.credential_store import CredentialNotFound, CredentialStore
+from evergarden.auth.credential_store import (
+    CredentialNotFound,
+    CredentialStore,
+    CredentialStoreError,
+)
 from evergarden.auth.oauth_coordinator import OAuthCoordinator
 from evergarden.auth.provider_oauth import MicrosoftOAuthClient, _parse_expiry
 
@@ -156,6 +160,18 @@ class MicrosoftAutoLogin:
             value = self.store.get(record_id(account))
         except CredentialNotFound:
             return {"account": account, "enrolled": False}
+        except CredentialStoreError:
+            return {
+                "account": account,
+                "enrolled": True,
+                "disabled_reason": "stored auto-login record is unreadable",
+            }
+        if not isinstance(value, dict):
+            return {
+                "account": account,
+                "enrolled": True,
+                "disabled_reason": "stored auto-login record is malformed",
+            }
         return {
             "account": account,
             "enrolled": True,

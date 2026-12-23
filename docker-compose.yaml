@@ -207,7 +207,7 @@ services:
     command: ["python", "-m", "deploy.scripts.scheduler"]
     profiles: [scheduler]
     # On stop a running `due` job gets 100 s to finish before SIGTERM, then 10 s more.
-    stop_grace_period: 120s
+    stop_grace_period: 130s
     depends_on:
       postgres:
         condition: service_healthy

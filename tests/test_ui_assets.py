@@ -6,20 +6,24 @@ from __future__ import annotations
 import base64
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlencode
 
 import pytest
+from conftest import message_record
 from fastapi.testclient import TestClient
 
 from apps.approval_ui.main import create_app as create_approval_app
 from apps.mail_ui.main import create_app as create_mail_app
 from evergarden.approvals.service import ApprovalRepository, ApprovalService
+from evergarden.archive.sqlite_archive import ArchiveWriter
 from evergarden.auth.admin_session import SESSION_COOKIE, AdminSessionAuth, credential_document
 from evergarden.config import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIL_PAGES = ["index.html", "login.html", "feedback.html", "settings.html"]
-APPROVAL_PAGES = ["review.html", "send.html", "oauth.html"]
+APPROVAL_PAGES = ["review.html", "send.html", "oauth.html", "oauth-callback.html"]
 REQUIRED = [
     "/assets/i18n.js",
     "/assets/locale-en.js",
@@ -59,6 +63,7 @@ def _mail_client(tmp_path: Path) -> TestClient:
     password = "correct horse battery staple"
     settings = Settings(
         mail_ui_enabled=True,
+        archive_dir=tmp_path / "archive",
         mail_ui_mcp_token_file=tmp_path / "token",
         admin_credential_file=_private(
             tmp_path / "admin.json", json.dumps(credential_document("admin", password))
@@ -124,6 +129,72 @@ def test_mail_pages_reference_only_served_assets(tmp_path: Path) -> None:
             assert client.get(asset).status_code == 200, f"{page}: {asset}"
 
 
+def test_message_reader_links_preserve_id_and_require_login(tmp_path: Path) -> None:
+    client, password = _mail_client(tmp_path)
+    message_id = "a" * 24
+    target = f"/?message_id={message_id}"
+    login_url = "/login?" + urlencode({"next": target})
+    detail = f"/api/messages/{message_id}"
+    writer = ArchiveWriter(tmp_path / "archive")
+    writer.upsert(
+        replace(
+            message_record(message_id),
+            body_html=(
+                '<table><tr><td style="color:red">Original layout</td></tr></table>'
+                '<script>active code</script><img src="https://img.example.test/pixel">'
+                '<a href="https://example.test">Read more</a>'
+            ),
+        )
+    )
+    writer.upsert(replace(message_record("b" * 24, uid=2), body_html=""))
+    for url in (target, f"/mail/{message_id}", f"/message?id={message_id}"):
+        assert client.get(url).request.url.path == "/login"
+        assert str(client.get(url).request.url).endswith(login_url)
+    for url in (detail, f"{detail}/html", f"{detail}/attachments"):
+        assert client.get(url).status_code == 401
+    assert client.post("/api/login", json={"username": "admin", "password": password}).is_success
+    assert client.get(login_url, follow_redirects=False).headers["location"] == target
+    assert client.get(target).is_success
+    info = client.get(detail)
+    assert info.headers["cache-control"] == "no-store"
+    assert info.json()["has_html"] is True
+    assert client.get(info.json()["feedback_url"], follow_redirects=False).status_code == 200
+    assert info.json()["body_html"] is None
+    assert client.get(f"/api/messages/{'b' * 24}").json()["has_html"] is False
+    assert client.get(f"/api/messages/{'c' * 24}").status_code == 404
+    html = client.get(f"{detail}/html")
+    assert 'style="color:red"' in html.text
+    assert "Original layout" in html.text
+    assert 'target="_blank" rel="noopener noreferrer"' in html.text
+    assert "active code" not in html.text
+    assert "img.example.test" not in html.text
+    assert "sandbox" in html.headers["content-security-policy"]
+    assert "default-src 'none'" in html.headers["content-security-policy"]
+    assert html.headers["x-frame-options"] == "SAMEORIGIN"
+    assert html.headers["cache-control"] == "no-store"
+
+
+def test_mail_assets_revalidate_without_serving_private_scripts_to_anonymous_users(
+    tmp_path: Path,
+) -> None:
+    client, password = _mail_client(tmp_path)
+    style = client.get("/assets/styles.css")
+    assert style.headers["cache-control"] == "private, no-cache"
+    assert (
+        client.get(
+            "/assets/styles.css", headers={"If-None-Match": style.headers["etag"]}
+        ).status_code
+        == 304
+    )
+    assert client.post("/api/login", json={"username": "admin", "password": password}).is_success
+    script = client.get("/assets/app.js")
+    assert script.headers["cache-control"] == "private, no-cache"
+    headers = {"If-None-Match": script.headers["etag"]}
+    assert client.get("/assets/app.js", headers=headers).status_code == 304
+    client.cookies.clear()
+    assert client.get("/assets/app.js", headers=headers).status_code == 401
+
+
 def test_approval_pages_reference_only_served_assets(tmp_path: Path) -> None:
     client = _approval_client(tmp_path)
     for page in APPROVAL_PAGES:
@@ -133,7 +204,9 @@ def test_approval_pages_reference_only_served_assets(tmp_path: Path) -> None:
             expected = CONTENT_TYPES[Path(asset).suffix]
             assert response.headers["content-type"].startswith(expected), asset
     client.cookies.clear()
-    assert client.get("/assets/i18n.js").status_code == 401
+    assert client.get("/assets/review.js").status_code == 401
+    for asset in _asset_references(ROOT / "apps/approval_ui/static/oauth-callback.html"):
+        assert client.get(asset).status_code == 200, asset
 
 
 def test_shared_catalogues_are_served_byte_for_byte(tmp_path: Path) -> None:

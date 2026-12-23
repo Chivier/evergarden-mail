@@ -24,4 +24,5 @@ config/*.sops.yaml
 !.env.example
 docs/internal
 .claude
+.hya
 plan.md

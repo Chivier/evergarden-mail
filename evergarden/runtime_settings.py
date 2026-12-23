@@ -7,7 +7,9 @@ Every process reads the same file at startup, including one-shot workers.
 
 from __future__ import annotations
 
+import zoneinfo
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
@@ -101,6 +103,17 @@ class RuntimeSettingsManager:
             choices = EDITABLE_SETTINGS[name][2]
             if choices and value not in choices:
                 raise RuntimeSettingsError(f"invalid choice for EVERGARDEN_{name.upper()}")
+            if name == "schedule_timezone" and value:
+                try:
+                    zoneinfo.ZoneInfo(str(value))
+                except zoneinfo.ZoneInfoNotFoundError as exc:
+                    raise RuntimeSettingsError(
+                        "invalid timezone for EVERGARDEN_SCHEDULE_TIMEZONE"
+                    ) from exc
+            if kind == "url" and value:
+                parsed = urlsplit(str(value))
+                if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.fragment:
+                    raise RuntimeSettingsError(f"invalid URL for EVERGARDEN_{name.upper()}")
         try:
             return Settings(**{**self.current.model_dump(), **values})
         except ValidationError as exc:

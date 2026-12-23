@@ -109,6 +109,23 @@ CREATE TABLE IF NOT EXISTS provider_identity_conflicts (
     cleared_at TEXT,
     PRIMARY KEY(account,folder,uid_validity,uid)
 );
+-- Explicitly preserved, non-equivalent provider copies. Never usable as
+-- locators for the original message; raw_message is an immutable authenticated
+-- encrypted MIME envelope, using the archive attachment key and variant AAD.
+CREATE TABLE IF NOT EXISTS provider_message_variants (
+    account TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    uid_validity TEXT NOT NULL,
+    uid INTEGER NOT NULL,
+    stable_id TEXT NOT NULL,
+    provider_raw_body_sha256 TEXT NOT NULL,
+    archive_raw_body_sha256 TEXT NOT NULL,
+    raw_message BLOB NOT NULL,
+    flags TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+    preserved_at TEXT NOT NULL,
+    PRIMARY KEY(account,folder,uid_validity,uid,provider_raw_body_sha256)
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     subject, sender_name, body_text, content='messages', content_rowid='rowid'
 );

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the Evergarden web UI's internal MCP grant daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

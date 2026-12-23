@@ -67,14 +67,26 @@ def test_connections_bound_connect_query_and_lock_waits(monkeypatch) -> None:
     )
     database.connect("postgresql://db/evergarden", row_factory=dict)
     database.connect("postgresql://db/evergarden", bounded=False)
+    database.connect("postgresql://db/evergarden?keepalives=0", bounded=False)
+    keepalive_defaults = {
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 3,
+    }
     assert calls[0][1] == {
         "connect_timeout": database.CONNECT_TIMEOUT_SECONDS,
         "options": database.BOUNDED_SESSION_OPTIONS,
         "row_factory": dict,
+        **keepalive_defaults,
     }
     assert "statement_timeout" in calls[0][1]["options"]
     assert "lock_timeout" in calls[0][1]["options"]
-    assert calls[1][1] == {"connect_timeout": database.CONNECT_TIMEOUT_SECONDS}
+    assert calls[1][1] == {
+        "connect_timeout": database.CONNECT_TIMEOUT_SECONDS,
+        **keepalive_defaults,
+    }
+    assert calls[2][1] == {"connect_timeout": database.CONNECT_TIMEOUT_SECONDS}
 
 
 def test_approval_repository_uses_bounded_connections(fixed_now, monkeypatch) -> None:
